@@ -13,7 +13,7 @@ export interface AuthRequest extends Request {
 
 export const authenticate = (
 	req: Request,
-	res: Response,
+	_res: Response,
 	next: NextFunction
 ) => {
 	try {
@@ -42,6 +42,33 @@ export const authenticate = (
 			);
 		}
 		next(err);
+	}
+};
+
+export const optionalAuth = (
+	req: Request,
+	_res: Response,
+	next: NextFunction
+) => {
+	try {
+		const authHeader = req.headers.authorization;
+		if (!authHeader || !authHeader.startsWith('Bearer ')) {
+			return next();
+		}
+
+		const token = authHeader.split(' ')[1];
+		const jwtSecret = process.env.JWT_SECRET || config.env;
+
+		const decoded = jwt.verify(token, jwtSecret) as {
+			id: string;
+			role: 'Admin' | 'Moderator';
+		};
+
+		(req as AuthRequest).user = decoded;
+		next();
+	} catch {
+		// If token invalid or expired, continue as unauthenticated
+		next();
 	}
 };
 
@@ -94,7 +121,7 @@ function can(role: 'Admin' | 'Moderator', capability: Capability): boolean {
 }
 
 export const authorize = (...capabilities: Capability[]) => {
-	return (req: Request, res: Response, next: NextFunction) => {
+	return (req: Request, _res: Response, next: NextFunction) => {
 		const authReq = req as AuthRequest;
 		if (!authReq.user) {
 			return next(

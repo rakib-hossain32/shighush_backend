@@ -47,11 +47,11 @@ export const getStatistics = async (
 		// Get total reported amount
 		const amountAggregation = await Report.aggregate([
 			{ $match: baseQuery },
-			{ $match: { 'money.amount': { $exists: true, $ne: null } } },
+			{ $match: { moneyAmount: { $exists: true, $ne: null, $gt: 0 } } },
 			{
 				$group: {
 					_id: null,
-					total: { $sum: '$money.amount' },
+					total: { $sum: '$moneyAmount' },
 				},
 			},
 		]);
@@ -100,7 +100,7 @@ export const getStatistics = async (
 			{ $match: baseQuery },
 			{
 				$group: {
-					_id: '$location.area',
+					_id: '$area',
 					count: { $sum: 1 },
 					categories: { $push: '$category' },
 				},

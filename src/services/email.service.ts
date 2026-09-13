@@ -81,7 +81,7 @@ export class EmailService {
 
 		// In production, get email from report submission form
 		// For now, skip actual sending
-		console.log(`Would send report received email for ${caseId}`);
+		console.log(`Would send report received email for ${caseId} with subject: ${subject} (${html.length} chars)`);
 		return true;
 	}
 
@@ -122,7 +122,7 @@ export class EmailService {
 			</html>
 		`;
 
-		console.log(`Would send appeal received email for ${caseId}`);
+		console.log(`Would send appeal received email for ${caseId} with subject: ${subject} (${html.length} chars)`);
 		return true;
 	}
 

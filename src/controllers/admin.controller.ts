@@ -11,9 +11,9 @@ import { AuthRequest } from '@/middlewares/auth.middleware';
  * Get dashboard overview stats (ADMIN/MODERATOR)
  */
 export const getDashboardStats = async (
-	req: Request,
+	_req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const [
@@ -24,12 +24,12 @@ export const getDashboardStats = async (
 			todayReports,
 		] = await Promise.all([
 			Report.countDocuments(),
-			Report.countDocuments({ status: 'received' }),
-			Report.countDocuments({ status: 'published' }),
+			Report.countDocuments({ status: { $in: ['received', 'submitted', 'needs_info', 'under_review'] } }),
+			Report.countDocuments({ status: { $in: ['published', 'resolved'] } }),
 			// Get actual reports with PII findings, not just count
 			Report.find({
 				piiFindings: { $exists: true, $ne: [] },
-				status: { $in: ['received', 'under_review'] },
+				status: { $in: ['received', 'submitted', 'needs_info', 'under_review'] },
 			})
 				.populate('institutionId', 'nameBn slug')
 				.sort({ createdAt: -1 })
@@ -46,28 +46,43 @@ export const getDashboardStats = async (
 			data: {
 				metrics: [
 					{ key: 'total', label: 'মোট রিপোর্ট', value: totalReports },
-					{ key: 'queue', label: 'রিভিউ প্রয়োজন', value: awaitingReview },
+					{
+						key: 'queue',
+						label: 'রিভিউ প্রয়োজন',
+						value: awaitingReview,
+					},
 					{ key: 'published', label: 'প্রকাশিত', value: published },
 					{ key: 'today', label: 'আজকের', value: todayReports },
 				],
 				piiAlerts: piiAlertsReports.map((report: any) => {
 					// Safely extract institution data
-					const institutionData = report.institutionId && typeof report.institutionId === 'object'
-						? {
-								id: report.institutionId._id?.toString() || '',
-								nameBn: report.institutionId.nameBn || report.institutionName || 'অজানা প্রতিষ্ঠান',
-								slug: report.institutionId.slug || '',
-							}
-						: {
-								id: '',
-								nameBn: report.institutionName || 'অজানা প্রতিষ্ঠান',
-								slug: '',
-							};
+					const institutionData =
+						report.institutionId &&
+						typeof report.institutionId === 'object'
+							? {
+									id:
+										report.institutionId._id?.toString() ||
+										'',
+									nameBn:
+										report.institutionId.nameBn ||
+										report.institutionName ||
+										'অজানা প্রতিষ্ঠান',
+									slug: report.institutionId.slug || '',
+								}
+							: {
+									id: '',
+									nameBn:
+										report.institutionName ||
+										'অজানা প্রতিষ্ঠান',
+									slug: '',
+								};
 
 					return {
 						id: report._id.toString(),
 						publicId: report.caseId || '',
-						title: report.narrative?.substring(0, 100) || 'শিরোনাম নেই',
+						title:
+							report.narrative?.substring(0, 100) ||
+							'শিরোনাম নেই',
 						summary: report.narrative?.substring(0, 200) || '',
 						category: report.category || 'other',
 						status: report.status || 'received',
@@ -76,15 +91,20 @@ export const getDashboardStats = async (
 							area: report.area || '',
 						},
 						piiFindings: report.piiFindings || [],
-						submittedAt: report.createdAt?.toISOString() || new Date().toISOString(),
-						verificationLevel: report.verificationLevel || 'unverified',
+						submittedAt:
+							report.createdAt?.toISOString() ||
+							new Date().toISOString(),
+						verificationLevel:
+							report.verificationLevel || 'unverified',
 						rawNarrative: report.narrative || '',
 						moderatorNotes: [],
 						evidence: [],
 						slug: '',
 						narrative: report.narrative || '',
 						publishedAt: report.publishedAt?.toISOString() || '',
-						updatedAt: report.updatedAt?.toISOString() || new Date().toISOString(),
+						updatedAt:
+							report.updatedAt?.toISOString() ||
+							new Date().toISOString(),
 					};
 				}),
 			},
@@ -100,7 +120,7 @@ export const getDashboardStats = async (
 export const listUsers = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const page = parseInt(req.query.page as string) || 1;
@@ -159,7 +179,7 @@ const createUserSchema = z.object({
 export const createUser = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const authReq = req as AuthRequest;
@@ -169,7 +189,7 @@ export const createUser = async (
 			throw new ApiError(
 				Constants.HTTP_STATUS.BAD_REQUEST,
 				'Invalid input',
-				result.error.errors
+				result.error.errors,
 			);
 		}
 
@@ -178,7 +198,7 @@ export const createUser = async (
 		if (existing) {
 			throw new ApiError(
 				Constants.HTTP_STATUS.CONFLICT,
-				'User with this email already exists'
+				'User with this email already exists',
 			);
 		}
 
@@ -216,7 +236,7 @@ export const createUser = async (
 export const updateUserRole = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const authReq = req as AuthRequest;
@@ -224,17 +244,23 @@ export const updateUserRole = async (
 		const { role } = req.body;
 
 		if (!['Admin', 'Moderator'].includes(role)) {
-			throw new ApiError(Constants.HTTP_STATUS.BAD_REQUEST, 'Invalid role');
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'Invalid role',
+			);
 		}
 
 		const user = await User.findByIdAndUpdate(
 			id,
 			{ role },
-			{ new: true }
+			{ new: true },
 		).select('-password');
 
 		if (!user) {
-			throw new ApiError(Constants.HTTP_STATUS.NOT_FOUND, 'User not found');
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'User not found',
+			);
 		}
 
 		// Audit log
@@ -266,7 +292,7 @@ export const updateUserRole = async (
 export const listAuditLogs = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const page = parseInt(req.query.page as string) || 1;
@@ -297,22 +323,54 @@ export const listAuditLogs = async (
 			AuditLog.countDocuments(filters),
 		]);
 
+		function getAuditSummary(action: string, details: any): string {
+			if (!details) return action;
+			if (action.includes('publish') || (action.includes('status') && details.to === 'published')) {
+				return `নথি প্রকাশ করা হয়েছে ${details.verificationLevel ? `(যাচাই স্তর: ${details.verificationLevel})` : ''}`;
+			}
+			if (action.includes('reject') || (action.includes('status') && details.to === 'rejected')) {
+				return `নথি প্রত্যাখ্যান করা হয়েছে${details.moderatorNote ? ` (কারণ: ${details.moderatorNote})` : ''}`;
+			}
+			if (action.includes('remove') || (action.includes('status') && details.to === 'removed')) {
+				return `নথি অপসারণ করা হয়েছে${details.moderatorNote ? ` (কারণ: ${details.moderatorNote})` : ''}`;
+			}
+			if (action.includes('request_info') || (action.includes('status') && details.to === 'under_review')) {
+				return 'অতিরিক্ত তথ্যের জন্য অপেক্ষমাণ রাখা হয়েছে';
+			}
+			if (action.includes('redact')) {
+				return `ব্যক্তিগত তথ্য রিডাকশন সম্পন্ন (${details.piiFoundAfter ?? 0}টি চিহ্নিত)`;
+			}
+			if (action.includes('assign')) {
+				return 'মডারেটর নথির রিভিউ দায়িত্ব গ্রহণ করেছেন';
+			}
+			if (action.includes('user:create') || action.includes('user.create')) {
+				return `নতুন স্টাফ একাউন্ট তৈরি: ${details.email || ''} (${details.role === 'Admin' ? 'অ্যাডমিন' : 'মডারেটর'})`;
+			}
+			if (action.includes('role')) {
+				return `স্টাফের ভূমিকা পরিবর্তন: ${details.role === 'Admin' ? 'অ্যাডমিন' : 'মডারেটর'}`;
+			}
+			return typeof details === 'string' ? details : JSON.stringify(details);
+		}
+
 		// Transform logs to ensure proper structure
-		const transformedLogs = logs.map((log: any) => ({
-			id: log._id.toString(),
-			actor: {
-				id: log.userId?._id?.toString() || '',
-				name: log.userId?.name || 'Unknown',
-				role: log.userId?.role || 'Moderator',
-			},
-			action: log.action,
-			target: {
-				type: log.targetType,
-				id: log.targetId,
-			},
-			summary: log.details ? JSON.stringify(log.details) : '',
-			at: log.createdAt.toISOString(),
-		}));
+		const transformedLogs = logs.map((log: any) => {
+			const normalizedAction = log.action ? log.action.replace(':', '.') : 'unknown';
+			return {
+				id: log._id.toString(),
+				actor: {
+					id: log.userId?._id?.toString() || '',
+					name: log.userId?.name || 'অ্যাডমিন',
+					role: log.userId?.role || 'Moderator',
+				},
+				action: normalizedAction,
+				target: {
+					type: log.targetType,
+					id: log.targetId,
+				},
+				summary: getAuditSummary(log.action, log.details),
+				at: log.createdAt.toISOString(),
+			};
+		});
 
 		// Return in ApiListResponse format
 		res.json({

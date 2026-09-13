@@ -5,17 +5,22 @@ import {
 	getReportByCaseId,
 	getReportById,
 	updateReportStatus,
+	assignReport,
 	redactReport,
 } from '@/controllers/report.controller';
-import { authenticate, authorize } from '@/middlewares/auth.middleware';
+import { trackCase } from '@/controllers/track.controller';
+import { authenticate, authorize, optionalAuth } from '@/middlewares/auth.middleware';
+import { validate } from '@/middlewares/validate.middleware';
+import { createReportSchema } from '@/validation/report.validation';
 
 const router = Router();
 
-// Public routes
-router.post('/', createReport);
-router.get('/', listReports); // Public gets only published
+// Public / Semi-protected routes
+router.post('/', validate(createReportSchema), createReport);
+router.get('/', optionalAuth, listReports); // Public gets published; authenticated staff gets queue/all
 router.get('/case/:caseId', getReportByCaseId); // By case ID (শি-০০১)
-router.get('/:id', getReportById); // By MongoDB ID
+router.get('/track/:caseId', trackCase); // Private tracking — requires secretToken query param
+router.get('/:id', optionalAuth, getReportById); // By MongoDB ID
 
 // Protected routes
 router.patch(
@@ -23,6 +28,13 @@ router.patch(
 	authenticate,
 	authorize('report:review'),
 	updateReportStatus
+);
+
+router.post(
+	'/:id/assign',
+	authenticate,
+	authorize('report:review'),
+	assignReport
 );
 
 router.patch(

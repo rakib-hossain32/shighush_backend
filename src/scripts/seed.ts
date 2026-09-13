@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import dotenv from 'dotenv';
 import path from 'path';
+import { randomBytes } from 'crypto';
 import User from '../models/user.model';
 import Institution from '../models/institution.model';
 import Report from '../models/report.model';
@@ -132,6 +133,9 @@ const seedData = async () => {
 			// Report 1: Published with verification
 			{
 				caseId: 'SHI-0001',
+				secretToken: randomBytes(32).toString('hex'),
+				title: 'ট্রেড লাইসেন্স নবায়নে অতিরিক্ত ফি দাবির অভিযোগ',
+				summary: 'উপজেলা পরিষদে ট্রেড লাইসেন্স নবায়নের জন্য নির্ধারিত ফি ৫০০ টাকার বদলে ২০০০ টাকা দাবি করা হয়েছে।',
 				category: 'bribery',
 				institutionId: institutions[0]._id,
 				institutionName: institutions[0].nameBn,
@@ -156,6 +160,9 @@ const seedData = async () => {
 			// Report 2: Under review with PII findings
 			{
 				caseId: 'SHI-0002',
+				secretToken: randomBytes(32).toString('hex'),
+				title: 'জরুরি বিভাগে চিকিৎসাসেবা পেতে অনাকাঙ্ক্ষিত বিলম্ব',
+				summary: 'জরুরি বিভাগে রোগী নিয়ে যাওয়ার পর ৩ ঘণ্টা অপেক্ষা করতে হয়। কোনো জরুরি সেবা প্রদান করা হয়নি।',
 				category: 'service_denial',
 				institutionId: institutions[1]._id,
 				institutionName: institutions[1].nameBn,
@@ -175,6 +182,9 @@ const seedData = async () => {
 			// Report 3: Received (pending review) with PII
 			{
 				caseId: 'SHI-0003',
+				secretToken: randomBytes(32).toString('hex'),
+				title: 'জমির দলিল সংশোধনে সার্ভেয়ারের অনৈতিক অর্থ দাবি',
+				summary: 'সহকারী কমিশনার (ভূমি) অফিসে দলিল সংশোধনের জন্য অতিরিক্ত ৫,০০০ টাকা দাবি করা হয়।',
 				category: 'extortion',
 				institutionId: institutions[2]._id,
 				institutionName: institutions[2].nameBn,
@@ -196,6 +206,9 @@ const seedData = async () => {
 			// Report 4: Published - harassment case
 			{
 				caseId: 'SHI-0004',
+				secretToken: randomBytes(32).toString('hex'),
+				title: 'সাধারণ ডায়েরি (জিডি) করতে গিয়ে অসৌজন্যমূলক আচরণের শিকার',
+				summary: 'থানায় সাধারণ ডায়েরি করতে গেলে দায়িত্বপ্রাপ্ত কর্মকর্তা অসহযোগিতা ও দুর্ব্যবহার করেন।',
 				category: 'harassment',
 				institutionId: institutions[3]._id,
 				institutionName: institutions[3].nameBn,
@@ -217,6 +230,9 @@ const seedData = async () => {
 			// Report 5: Awaiting redaction with multiple PII
 			{
 				caseId: 'SHI-0005',
+				secretToken: randomBytes(32).toString('hex'),
+				title: 'পৌরসভায় ট্রেড লাইসেন্স প্রদানে কর্মকর্তার ঘুষ দাবি',
+				summary: 'পৌরসভার ট্রেড লাইসেন্স ইস্যুর জন্য আবেদনকারীর নিকট ১০,০০০ টাকা ঘুষ দাবি করা হয়েছে।',
 				category: 'abuse_of_power',
 				institutionId: institutions[4]._id,
 				institutionName: institutions[4].nameBn,
@@ -240,6 +256,9 @@ const seedData = async () => {
 			// Report 6: Under review - simple case
 			{
 				caseId: 'SHI-0006',
+				secretToken: randomBytes(32).toString('hex'),
+				title: 'ভিজিডি কার্ড তালিকাভুক্তিতে অনিয়ম ও অর্থ দাবি',
+				summary: 'ইউনিয়ন পরিষদে দুস্থদের জন্য নির্ধারিত ভিজিডি কার্ডের জন্য ৩,০০০ টাকা দাবি করা হয়েছে।',
 				category: 'fraud',
 				institutionId: institutions[5]._id,
 				institutionName: institutions[5].nameBn,
@@ -262,6 +281,9 @@ const seedData = async () => {
 			// Report 7: Received with PII
 			{
 				caseId: 'SHI-0007',
+				secretToken: randomBytes(32).toString('hex'),
+				title: 'রাস্তা নির্মাণ টেন্ডারে অনিয়ম ও অস্বচ্ছতার অভিযোগ',
+				summary: 'উপজেলা পরিষদের রাস্তা সংস্কারের টেন্ডারে সর্বনিম্ন দরদাতা হওয়া সত্ত্বেও কাজ না দেওয়ার অভিযোগ।',
 				category: 'procurement_irregularity',
 				institutionId: institutions[0]._id,
 				institutionName: institutions[0].nameBn,
@@ -280,6 +302,9 @@ const seedData = async () => {
 			// Report 8: Published - old case
 			{
 				caseId: 'SHI-0008',
+				secretToken: randomBytes(32).toString('hex'),
+				title: 'হাসপাতালে সরকারি ঔষধ প্রদানে অর্থ আদায়ের অভিযোগ',
+				summary: 'উপজেলা স্বাস্থ্য কমপ্লেক্সে বিনামূল্যে সরবরাহের ঔষধ দেওয়ার জন্য নার্স টাকা নিয়েছেন।',
 				category: 'bribery',
 				institutionId: institutions[1]._id,
 				institutionName: institutions[1].nameBn,
@@ -306,8 +331,8 @@ const seedData = async () => {
 		console.log('📊 Updating institution metrics...');
 		for (const institution of institutions) {
 			const count = await Report.countDocuments({ institutionId: institution._id });
-			const verifiedCount = await Report.countDocuments({ 
-				institutionId: institution._id, 
+			const verifiedCount = await Report.countDocuments({
+				institutionId: institution._id,
 				verificationLevel: { $in: ['evidence_attached', 'corroborated', 'official_record'] }
 			});
 			institution.reportCount = count;
