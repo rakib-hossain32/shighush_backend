@@ -4,6 +4,7 @@
 	"description": "Production-ready Express TypeScript application",
 	"main": "dist/server.js",
 	"type": "commonjs",
+	"packageManager": "pnpm@10.28.0",
 	"scripts": {
 		"dev": "tsx watch src/server.ts",
 		"build": "tsc && tsc-alias",
