@@ -5,6 +5,7 @@ export interface IReport extends Document {
 	title?: string;
 	summary?: string;
 	institutionName: string;
+	institutionNameUnknown: boolean;
 	institutionId?: Types.ObjectId;
 	category: 'bribery' | 'extortion' | 'service_denial' | 'harassment' | 'abuse_of_power' | 'procurement_irregularity' | 'fraud' | 'other';
 	area: string;
@@ -12,6 +13,7 @@ export interface IReport extends Document {
 	incidentDate: Date;
 	incidentDatePrecision: 'exact' | 'month' | 'year' | 'unknown' | 'approximate' | 'month_only' | 'year_only';
 	narrative: string;
+	rawNarrative?: string;
 	moneyAmount?: number;
 	moneyType?: 'requested' | 'paid' | 'unknown';
 	officialFee?: number;
@@ -45,9 +47,10 @@ export interface IReport extends Document {
 const reportSchema = new Schema<IReport>(
 	{
 		caseId: { type: String, required: true, unique: true },
-		title: { type: String },
+		title: { type: String, trim: true, maxlength: 200 },
 		summary: { type: String },
-		institutionName: { type: String, required: true },
+		institutionName: { type: String, required: true, trim: true, maxlength: 200 },
+		institutionNameUnknown: { type: Boolean, default: false },
 		institutionId: { type: Schema.Types.ObjectId, ref: 'Institution' },
 		category: { 
 			type: String, 
@@ -63,6 +66,7 @@ const reportSchema = new Schema<IReport>(
 			default: 'exact' 
 		},
 		narrative: { type: String, required: true },
+		rawNarrative: { type: String, select: false },
 		moneyAmount: { type: Number },
 		moneyType: { type: String, enum: ['requested', 'paid', 'unknown'], default: 'unknown' },
 		officialFee: { type: Number },
@@ -96,7 +100,7 @@ const reportSchema = new Schema<IReport>(
 		redactionNotes: { type: String },
 		piiFindings: { type: [String], default: [] },
 	},
-	{ timestamps: true }
+	{ timestamps: true, optimisticConcurrency: true }
 );
 
 // Index for efficient queries

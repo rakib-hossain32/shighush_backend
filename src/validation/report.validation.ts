@@ -34,11 +34,19 @@ const areaSlug = z.string().trim().min(1, 'ঘটনার এলাকা ব�
 
 export const createReportSchema = z
 	.object({
+		title: z
+			.string()
+			.trim()
+			.min(5, 'অভিযোগের শিরোনাম অন্তত ৫ অক্ষরে লিখুন')
+			.max(200, 'শিরোনামটি ২০০ অক্ষরের মধ্যে রাখুন'),
+
 		institutionName: z
 			.string()
 			.trim()
-			.min(3, 'প্রতিষ্ঠান বা দফতরের নাম লিখুন (কমপক্ষে ৩ অক্ষর)')
-			.max(200, 'নামটি অনেক বড় হয়ে গেছে'),
+			.max(200, 'নামটি অনেক বড় হয়ে গেছে')
+			.default(''),
+
+		institutionNameUnknown: z.boolean().default(false),
 
 		category: z.enum(REPORT_CATEGORIES, {
 			errorMap: () => ({ message: 'অভিযোগের ধরন বেছে নিন' }),
@@ -46,7 +54,15 @@ export const createReportSchema = z
 
 		area: areaSlug,
 
-		officeName: z.string().trim().max(200).optional(),
+		officeName: z
+			.string()
+			.trim()
+			.max(200)
+			.refine(
+				(value) => !value || /[\u0980-\u09FF]/.test(value),
+				'শাখা / অফিসের নাম বাংলায় লিখুন',
+			)
+			.optional(),
 
 		incidentDate: z
 			.string()
@@ -87,6 +103,13 @@ export const createReportSchema = z
 		enableAnonymousInbox: z.boolean().default(false),
 	})
 	.superRefine((value, ctx) => {
+		if (!value.institutionNameUnknown && value.institutionName.length < 3) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ['institutionName'],
+				message: 'প্রতিষ্ঠানের নাম লিখুন, অথবা নাম জানা নেই নির্বাচন করুন',
+			});
+		}
 		// Amount without type is ambiguous
 		if (value.moneyAmount !== undefined && value.moneyType === 'unknown') {
 			ctx.addIssue({

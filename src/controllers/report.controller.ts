@@ -1,5 +1,14 @@
 import { Request, Response, NextFunction } from 'express';
-import { Types } from 'mongoose';
+import { Types, Error as MongooseError } from 'mongoose';
+import { z } from 'zod';
+import User from '@/models/user.model';
+import Evidence from '@/models/evidence.model';
+import {
+	ACTIVE_REPORT_STATUSES,
+	assertActiveReport,
+	assertDecisionAllowed,
+	assertReviewAccess,
+} from '@/utils/moderationPolicy';
 import { randomBytes } from 'crypto';
 import Report from '@/models/report.model';
 import AuditLog from '@/models/auditLog.model';
@@ -9,6 +18,8 @@ import { AuthRequest } from '@/middlewares/auth.middleware';
 import { detectPii, summarisePii } from '@/utils/piiDetection';
 import { generateCaseId } from '@/utils/caseId';
 import { type CreateReportInput } from '@/validation/report.validation';
+import { officeNameBn } from '@/utils/officeNameBn';
+import { getNextRoundRobinModerator } from '@/utils/moderatorAssignment';
 
 /** Extended request type carrying data pre-validated by the validate() middleware. */
 type ValidatedRequest<T> = Request & { validated: T };
@@ -19,7 +30,7 @@ type ValidatedRequest<T> = Request & { validated: T };
 export const createReport = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		// Data is pre-validated and typed by the validate(createReportSchema) middleware.
@@ -34,15 +45,20 @@ export const createReport = async (
 		const caseId = generateCaseId(reportCount + 1);
 		const secretToken = randomBytes(32).toString('hex');
 
+		// Auto-assign to next moderator via Round-Robin
+		const autoAssignedModerator = await getNextRoundRobinModerator();
+
 		// Create report
 		const report = await Report.create({
 			caseId,
 			secretToken,
 			...data,
+			officeName: officeNameBn(data.officeName),
 			incidentDate: new Date(data.incidentDate),
 			piiFindings: piiSummary,
 			status: 'received',
 			verificationLevel: 'unverified',
+			assignedTo: autoAssignedModerator?.id || undefined,
 		});
 
 		res.status(Constants.HTTP_STATUS.CREATED).json({
@@ -56,7 +72,8 @@ export const createReport = async (
 				 * The reporter must save it immediately.
 				 */
 				secretToken,
-				message: 'রিপোর্ট সফলভাবে জমা হয়েছে। রিভিউ করার পর প্রকাশ করা হবে।',
+				message:
+					'রিপোর্ট সফলভাবে জমা হয়েছে। রিভিউ করার পর প্রকাশ করা হবে।',
 			},
 		});
 	} catch (err) {
@@ -70,14 +87,17 @@ export const createReport = async (
 export const listReports = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const authReq = req as AuthRequest;
 		const isStaff = !!authReq.user;
 
-		const page = parseInt(req.query.page as string) || 1;
-		const limit = parseInt(req.query.limit as string) || 20;
+		const page = Math.max(1, parseInt(req.query.page as string) || 1);
+		const limit = Math.min(
+			100,
+			Math.max(1, parseInt(req.query.limit as string) || 20),
+		);
 		const skip = (page - 1) * limit;
 
 		type ReportFilter = Record<string, unknown>;
@@ -97,18 +117,49 @@ export const listReports = async (
 					statusList = rawStatus.split(',').map((s) => s.trim());
 				}
 
+				if (statusList.includes('under_review'))
+					statusList.push('awaiting_redaction');
 				if (statusList.length > 0) {
 					// Map 'submitted' and 'received' synonymously
-					if (statusList.includes('submitted') && !statusList.includes('received')) {
+					if (
+						statusList.includes('submitted') &&
+						!statusList.includes('received')
+					) {
 						statusList.push('received');
 					}
-					if (statusList.includes('received') && !statusList.includes('submitted')) {
+					if (
+						statusList.includes('received') &&
+						!statusList.includes('submitted')
+					) {
 						statusList.push('submitted');
 					}
 					filters.status = { $in: statusList };
 				}
 			}
 		}
+
+		if (
+			isStaff &&
+			req.query.view !== undefined &&
+			req.query.view !== 'all'
+		) {
+			const statuses =
+				req.query.view === 'completed'
+					? [
+							'published',
+							'resolved',
+							'rejected',
+							'removed',
+							'archived',
+						]
+					: ACTIVE_REPORT_STATUSES;
+			filters.$and = [{ status: { $in: statuses } }];
+			if (req.query.view !== 'completed') filters.publishedAt = null;
+		}
+		if (isStaff && req.query.assignment === 'mine')
+			filters.assignedTo = authReq.user!.id;
+		if (isStaff && req.query.assignment === 'unassigned')
+			filters.assignedTo = null;
 
 		if (req.query.category) {
 			const rawCat = req.query.category;
@@ -148,13 +199,17 @@ export const listReports = async (
 		}
 
 		if (req.query.search && typeof req.query.search === 'string') {
-			const term = req.query.search.trim();
+			const term = req.query.search
+				.trim()
+				.slice(0, 120)
+				.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 			if (term) {
 				filters.$or = [
 					{ caseId: { $regex: term, $options: 'i' } },
 					{ title: { $regex: term, $options: 'i' } },
 					{ narrative: { $regex: term, $options: 'i' } },
 					{ institutionName: { $regex: term, $options: 'i' } },
+					{ officeName: { $regex: term, $options: 'i' } },
 				];
 			}
 		}
@@ -162,32 +217,52 @@ export const listReports = async (
 		const [reports, total] = await Promise.all([
 			Report.find(filters)
 				.populate('institutionId', 'slug nameBn category')
-				.sort({ createdAt: -1 })
+				.populate('assignedTo', 'name')
+				.sort({
+					createdAt: req.query.sort === 'oldest' ? 1 : -1,
+					_id: req.query.sort === 'oldest' ? 1 : -1,
+				})
 				.skip(skip)
 				.limit(limit)
-				.select(isStaff ? '' : '-piiFindings -reviewedBy')
+				.select(
+					isStaff
+						? ''
+						: '-piiFindings -reviewedBy -rawNarrative -moderatorNote -moderatorNotes -redactionNotes -assignedTo',
+				)
 				.lean(),
 			Report.countDocuments(filters),
 		]);
 
 		// Transform reports to ensure consistent structure
 		const transformedReports = reports.map((report) => {
-			const r = report as typeof report & { institutionId?: { _id?: unknown; nameBn?: string; slug?: string } };
-			const institutionData = r.institutionId && typeof r.institutionId === 'object'
-				? {
-						id: String(r.institutionId._id ?? ''),
-						nameBn: r.institutionId.nameBn || r.institutionName || 'অজানা প্রতিষ্ঠান',
-						slug: r.institutionId.slug || '',
-					}
-				: {
-						id: '',
-						nameBn: r.institutionName || 'অজানা প্রতিষ্ঠান',
-						slug: '',
-					};
+			const r = report as typeof report & {
+				institutionId?: {
+					_id?: unknown;
+					nameBn?: string;
+					slug?: string;
+				};
+			};
+			const institutionData =
+				r.institutionId && typeof r.institutionId === 'object'
+					? {
+							id: String(r.institutionId._id ?? ''),
+							nameBn:
+								r.institutionId.nameBn ||
+								r.institutionName ||
+								'অজানা প্রতিষ্ঠান',
+							slug: r.institutionId.slug || '',
+						}
+					: {
+							id: '',
+							nameBn: r.institutionName || 'অজানা প্রতিষ্ঠান',
+							slug: '',
+						};
 
 			const fallbackTitle =
 				report.title?.trim() ||
-				(report.narrative ? report.narrative.slice(0, 75).trim() : '') ||
+				(report.narrative
+					? report.narrative.slice(0, 75).trim()
+					: '') ||
 				`${institutionData.nameBn}-এ অনিয়মের অভিযোগ`;
 
 			const fallbackSummary =
@@ -201,6 +276,25 @@ export const listReports = async (
 			return {
 				...report,
 				id: report._id.toString(),
+				assignedTo: report.assignedTo
+					? {
+							id: String(report.assignedTo._id),
+							name:
+								(
+									report.assignedTo as unknown as {
+										name?: string;
+									}
+								).name || 'মডারেটর',
+						}
+					: undefined,
+				money:
+					report.moneyAmount != null
+						? {
+								amount: report.moneyAmount,
+								type: report.moneyType,
+								officialFee: report.officialFee,
+							}
+						: undefined,
 				publicId: report.caseId || '',
 				title: fallbackTitle,
 				summary: fallbackSummary,
@@ -208,10 +302,18 @@ export const listReports = async (
 				institution: institutionData,
 				location: {
 					area: report.area || '',
+					officeName: officeNameBn(report.officeName),
 				},
-				submittedAt: (report.createdAt as Date | undefined)?.toISOString() ?? new Date().toISOString(),
-				publishedAt: (report.publishedAt as Date | undefined)?.toISOString() ?? '',
-				updatedAt: (report.updatedAt as Date | undefined)?.toISOString() ?? new Date().toISOString(),
+				institutionNameUnknown: Boolean(report.institutionNameUnknown),
+				submittedAt:
+					(report.createdAt as Date | undefined)?.toISOString() ??
+					new Date().toISOString(),
+				publishedAt:
+					(report.publishedAt as Date | undefined)?.toISOString() ??
+					'',
+				updatedAt:
+					(report.updatedAt as Date | undefined)?.toISOString() ??
+					new Date().toISOString(),
 			};
 		});
 
@@ -234,19 +336,30 @@ export const listReports = async (
  * Helper to transform a raw/lean Report document into consistent PublicReport shape
  */
 function transformReportToPublic(report: any) {
-	type PopulatedInstitution = { _id?: unknown; nameBn?: string; slug?: string; category?: string };
-	const rd = report as typeof report & { institutionId?: PopulatedInstitution };
-	const institutionData = rd.institutionId && typeof rd.institutionId === 'object'
-		? {
-				id: String(rd.institutionId._id ?? ''),
-				nameBn: rd.institutionId.nameBn || rd.institutionName || 'অজানা প্রতিষ্ঠান',
-				slug: rd.institutionId.slug || 'unknown',
-		  }
-		: {
-				id: '',
-				nameBn: rd.institutionName || 'অজানা প্রতিষ্ঠান',
-				slug: 'unknown',
-		  };
+	type PopulatedInstitution = {
+		_id?: unknown;
+		nameBn?: string;
+		slug?: string;
+		category?: string;
+	};
+	const rd = report as typeof report & {
+		institutionId?: PopulatedInstitution;
+	};
+	const institutionData =
+		rd.institutionId && typeof rd.institutionId === 'object'
+			? {
+					id: String(rd.institutionId._id ?? ''),
+					nameBn:
+						rd.institutionId.nameBn ||
+						rd.institutionName ||
+						'অজানা প্রতিষ্ঠান',
+					slug: rd.institutionId.slug || 'unknown',
+				}
+			: {
+					id: '',
+					nameBn: rd.institutionName || 'অজানা প্রতিষ্ঠান',
+					slug: 'unknown',
+				};
 
 	const fallbackTitle =
 		report.title?.trim() ||
@@ -266,7 +379,9 @@ function transformReportToPublic(report: any) {
 			id: 't-1',
 			status: 'submitted',
 			note: 'অভিযোগ নথিভুক্ত হয়েছে',
-			at: (report.createdAt as Date | undefined)?.toISOString() ?? new Date().toISOString(),
+			at:
+				(report.createdAt as Date | undefined)?.toISOString() ??
+				new Date().toISOString(),
 		},
 		...(report.status === 'published' && report.publishedAt
 			? [
@@ -274,9 +389,12 @@ function transformReportToPublic(report: any) {
 						id: 't-2',
 						status: 'published',
 						note: 'নাগরিক স্বার্থে যাচাই করে প্রকাশ করা হয়েছে',
-						at: (report.publishedAt as Date | undefined)?.toISOString() ?? new Date().toISOString(),
+						at:
+							(
+								report.publishedAt as Date | undefined
+							)?.toISOString() ?? new Date().toISOString(),
 					},
-			  ]
+				]
 			: []),
 	];
 
@@ -292,27 +410,35 @@ function transformReportToPublic(report: any) {
 		status: report.status || 'submitted',
 		verificationLevel: report.verificationLevel || 'unverified',
 		institution: institutionData,
+		institutionNameUnknown: Boolean(report.institutionNameUnknown),
 		location: {
 			area: report.area || '',
-			officeName: report.officeName || '',
+			officeName: officeNameBn(report.officeName),
 		},
 		incidentDate: {
-			from: (report.incidentDate as Date | undefined)?.toISOString() ?? '',
+			from:
+				(report.incidentDate as Date | undefined)?.toISOString() ?? '',
 			precision: report.incidentDatePrecision || 'exact',
 		},
-		money: report.moneyAmount !== undefined
-			? {
-					amount: report.moneyAmount,
-					currency: 'BDT',
-					type: report.moneyType || 'unknown',
-					officialFee: report.officialFee,
-			  }
-			: undefined,
+		money:
+			report.moneyAmount !== undefined
+				? {
+						amount: report.moneyAmount,
+						currency: 'BDT',
+						type: report.moneyType || 'unknown',
+						officialFee: report.officialFee,
+					}
+				: undefined,
 		evidence: [],
 		timeline,
-		submittedAt: (report.createdAt as Date | undefined)?.toISOString() ?? new Date().toISOString(),
-		publishedAt: (report.publishedAt as Date | undefined)?.toISOString() ?? '',
-		updatedAt: (report.updatedAt as Date | undefined)?.toISOString() ?? new Date().toISOString(),
+		submittedAt:
+			(report.createdAt as Date | undefined)?.toISOString() ??
+			new Date().toISOString(),
+		publishedAt:
+			(report.publishedAt as Date | undefined)?.toISOString() ?? '',
+		updatedAt:
+			(report.updatedAt as Date | undefined)?.toISOString() ??
+			new Date().toISOString(),
 	};
 }
 
@@ -322,11 +448,13 @@ function transformReportToPublic(report: any) {
 export const getReportByCaseId = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const rawCaseId = req.params.caseId;
-		const caseId = Array.isArray(rawCaseId) ? rawCaseId[0] : String(rawCaseId ?? '');
+		const caseId = Array.isArray(rawCaseId)
+			? rawCaseId[0]
+			: String(rawCaseId ?? '');
 		const authReq = req as AuthRequest;
 		const isStaff = !!authReq.user;
 
@@ -335,7 +463,14 @@ export const getReportByCaseId = async (
 			$or: [
 				{ caseId: caseId },
 				{ caseId: decodedId },
-				{ caseId: { $regex: new RegExp(`^${caseId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
+				{
+					caseId: {
+						$regex: new RegExp(
+							`^${caseId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
+							'i',
+						),
+					},
+				},
 			],
 		};
 		if (!isStaff) {
@@ -344,11 +479,26 @@ export const getReportByCaseId = async (
 
 		const report = await Report.findOne(filters)
 			.populate('institutionId', 'slug nameBn category')
-			.select(isStaff ? '' : '-piiFindings -reviewedBy -secretToken')
+			.populate(
+				isStaff
+					? [
+							{ path: 'assignedTo', select: 'name' },
+							{ path: 'moderatorNotes.author', select: 'name' },
+						]
+					: [],
+			)
+			.select(
+				isStaff
+					? '+rawNarrative'
+					: '-piiFindings -reviewedBy -secretToken -rawNarrative -moderatorNote -moderatorNotes -redactionNotes -assignedTo',
+			)
 			.lean();
 
 		if (!report) {
-			throw new ApiError(Constants.HTTP_STATUS.NOT_FOUND, 'Report not found');
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'Report not found',
+			);
 		}
 
 		const transformedReport = transformReportToPublic(report);
@@ -367,11 +517,39 @@ export const getReportByCaseId = async (
 export const updateReportStatus = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const { id } = req.params;
 		const authReq = req as AuthRequest;
+		const payload = z
+			.object({
+				status: z
+					.enum(['under_review', 'published', 'rejected', 'removed'])
+					.optional(),
+				decision: z
+					.enum(['publish', 'request_info', 'reject', 'remove'])
+					.optional(),
+				verificationLevel: z
+					.enum([
+						'unverified',
+						'evidence_attached',
+						'corroborated',
+						'official_record',
+					])
+					.optional(),
+				publicTitle: z.string().trim().max(200).optional(),
+				title: z.string().trim().max(200).optional(),
+				publicSummary: z.string().trim().max(1000).optional(),
+				summary: z.string().trim().max(1000).optional(),
+				publicNarrative: z.string().trim().max(20000).optional(),
+				redactionNotes: z.string().trim().max(2000).optional(),
+				moderatorNote: z.string().trim().max(2000).optional(),
+				expectedUpdatedAt: z.string().datetime().optional(),
+			})
+			.safeParse(req.body);
+		if (!payload.success)
+			throw new ApiError(400, 'সিদ্ধান্তের তথ্য সঠিক নয়।');
 		const {
 			status,
 			decision,
@@ -382,11 +560,18 @@ export const updateReportStatus = async (
 			summary,
 			redactionNotes,
 			moderatorNote,
-		} = req.body;
+			publicNarrative,
+			expectedUpdatedAt,
+		} = payload.data;
 
-		const report = await Report.findById(id);
+		if (!Types.ObjectId.isValid(String(id)))
+			throw new ApiError(404, 'নথি পাওয়া যায়নি।');
+		const report = await Report.findById(id).select('+rawNarrative');
 		if (!report) {
-			throw new ApiError(Constants.HTTP_STATUS.NOT_FOUND, 'Report not found');
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'Report not found',
+			);
 		}
 
 		const oldStatus = report.status;
@@ -407,14 +592,58 @@ export const updateReportStatus = async (
 					newStatus = 'removed';
 					break;
 				default:
-					throw new ApiError(Constants.HTTP_STATUS.BAD_REQUEST, 'Invalid decision');
+					throw new ApiError(
+						Constants.HTTP_STATUS.BAD_REQUEST,
+						'Invalid decision',
+					);
 			}
 		}
 
-		if (!newStatus || !['received', 'under_review', 'awaiting_redaction', 'published', 'rejected', 'archived', 'removed'].includes(newStatus)) {
-			throw new ApiError(Constants.HTTP_STATUS.BAD_REQUEST, 'Invalid status or decision');
+		if (
+			!newStatus ||
+			![
+				'received',
+				'under_review',
+				'awaiting_redaction',
+				'published',
+				'rejected',
+				'archived',
+				'removed',
+			].includes(newStatus)
+		) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'Invalid status or decision',
+			);
 		}
 
+		assertDecisionAllowed(report, authReq.user!, newStatus);
+		if (
+			expectedUpdatedAt &&
+			new Date(expectedUpdatedAt).getTime() !== report.updatedAt.getTime()
+		)
+			throw new ApiError(
+				409,
+				'নথিটি ইতিমধ্যে বদলেছে। পৃষ্ঠা রিফ্রেশ করে আবার দেখুন।',
+			);
+		if (['rejected', 'removed'].includes(newStatus) && !moderatorNote)
+			throw new ApiError(400, 'সিদ্ধান্তের কারণ লিখুন।');
+		if (newStatus === 'published') {
+			if (
+				!(publicTitle || title) ||
+				!publicSummary ||
+				!publicNarrative ||
+				!verificationLevel ||
+				!redactionNotes
+			)
+				throw new ApiError(
+					400,
+					'প্রকাশের আগে শিরোনাম, সারসংক্ষেপ, নিরাপদ বিবরণ, যাচাইয়ের স্তর ও রিডাকশন নোট দিন।',
+				);
+			if (!report.rawNarrative) report.rawNarrative = report.narrative;
+			report.narrative = publicNarrative;
+			report.piiFindings = summarisePii(detectPii(publicNarrative));
+		}
 		report.status = newStatus;
 
 		if (verificationLevel) {
@@ -450,12 +679,23 @@ export const updateReportStatus = async (
 			report.reviewedBy = authReq.user!.id as any;
 		}
 
-		await report.save();
+		try {
+			await report.save();
+		} catch (error) {
+			if (error instanceof MongooseError.VersionError)
+				throw new ApiError(
+					409,
+					'অন্য কেউ নথিটি হালনাগাদ করেছেন। পৃষ্ঠা রিফ্রেশ করুন।',
+				);
+			throw error;
+		}
 
 		// Audit log
 		await AuditLog.create({
 			userId: authReq.user!.id,
-			action: decision ? `report:moderate:${decision}` : 'report:status_change',
+			action: decision
+				? `report:moderate:${decision}`
+				: 'report:status_change',
 			targetType: 'report',
 			targetId: report._id.toString(),
 			details: {
@@ -486,12 +726,12 @@ export const updateReportStatus = async (
 };
 
 /**
- * Assign report to current moderator (ADMIN/MODERATOR)
+ * Assign a report to an admin-selected moderator
  */
 export const assignReport = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const { id } = req.params;
@@ -499,11 +739,61 @@ export const assignReport = async (
 
 		const report = await Report.findById(id);
 		if (!report) {
-			throw new ApiError(Constants.HTTP_STATUS.NOT_FOUND, 'Report not found');
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'Report not found',
+			);
 		}
 
-		report.assignedTo = authReq.user!.id as any;
-		await report.save();
+		if (authReq.user?.role !== 'Admin')
+			throw new ApiError(
+				403,
+				'শুধু অ্যাডমিন মডারেটর নির্বাচন করতে পারবেন।',
+			);
+		assertActiveReport(report);
+		const moderatorId = req.body.moderatorId;
+		let moderator: { _id: Types.ObjectId | string; name: string } | null =
+			null;
+		let assignmentMethod = 'manual';
+
+		if (moderatorId === 'auto' || req.body.autoAssign === true) {
+			const nextMod = await getNextRoundRobinModerator();
+			if (!nextMod)
+				throw new ApiError(400, 'কোনো Moderator পাওয়া যায়নি।');
+			moderator = { _id: nextMod.id, name: nextMod.name };
+			assignmentMethod = 'round_robin';
+		} else if (moderatorId === null || moderatorId === '') {
+			moderator = null;
+		} else {
+			if (
+				typeof moderatorId !== 'string' ||
+				!Types.ObjectId.isValid(moderatorId)
+			) {
+				throw new ApiError(400, 'একজন মডারেটর নির্বাচন করুন।');
+			}
+			const found = await User.findOne({
+				_id: moderatorId,
+				role: 'Moderator',
+			}).select('name');
+			if (!found)
+				throw new ApiError(400, 'নির্বাচিত মডারেটর পাওয়া যায়নি।');
+			moderator = { _id: found._id, name: found.name };
+		}
+
+		const previousAssignee = report.assignedTo?.toString();
+		report.assignedTo = moderator
+			? new Types.ObjectId(String(moderator._id))
+			: undefined;
+		try {
+			await report.save();
+		} catch (error) {
+			if (error instanceof MongooseError.VersionError)
+				throw new ApiError(
+					409,
+					'অন্য কেউ নথিটি হালনাগাদ করেছেন। পৃষ্ঠা রিফ্রেশ করুন।',
+				);
+			throw error;
+		}
 
 		// Audit log
 		await AuditLog.create({
@@ -511,7 +801,11 @@ export const assignReport = async (
 			action: 'report:assign',
 			targetType: 'report',
 			targetId: report._id.toString(),
-			details: { assignedTo: authReq.user!.id },
+			details: {
+				assignedTo: moderator ? moderator._id.toString() : null,
+				previousAssignee,
+				method: assignmentMethod,
+			},
 			ipAddress: req.ip,
 			userAgent: req.get('user-agent'),
 		});
@@ -520,7 +814,9 @@ export const assignReport = async (
 			success: true,
 			data: {
 				id: report._id.toString(),
-				assignedTo: { id: authReq.user!.id, name: (authReq.user as any).name || 'মডারেটর' },
+				assignedTo: moderator
+					? { id: moderator._id.toString(), name: moderator.name }
+					: null,
 			},
 		});
 	} catch (err) {
@@ -534,7 +830,7 @@ export const assignReport = async (
 export const redactReport = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const { id } = req.params;
@@ -542,22 +838,40 @@ export const redactReport = async (
 		const { narrative } = req.body;
 
 		if (!narrative || typeof narrative !== 'string') {
-			throw new ApiError(Constants.HTTP_STATUS.BAD_REQUEST, 'Narrative required');
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'Narrative required',
+			);
 		}
 
 		const report = await Report.findById(id);
 		if (!report) {
-			throw new ApiError(Constants.HTTP_STATUS.NOT_FOUND, 'Report not found');
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'Report not found',
+			);
 		}
 
+		assertReviewAccess(report, authReq.user!);
+		assertActiveReport(report);
 		const oldNarrative = report.narrative;
+		if (!report.rawNarrative) report.rawNarrative = oldNarrative;
 		report.narrative = narrative;
 
 		// Re-detect PII after redaction
 		const piiFindings = detectPii(narrative);
 		report.piiFindings = summarisePii(piiFindings);
 
-		await report.save();
+		try {
+			await report.save();
+		} catch (error) {
+			if (error instanceof MongooseError.VersionError)
+				throw new ApiError(
+					409,
+					'অন্য কেউ নথিটি হালনাগাদ করেছেন। পৃষ্ঠা রিফ্রেশ করুন।',
+				);
+			throw error;
+		}
 
 		// Audit log
 		await AuditLog.create({
@@ -565,7 +879,7 @@ export const redactReport = async (
 			action: 'report:redact',
 			targetType: 'report',
 			targetId: report._id.toString(),
-			details: { 
+			details: {
 				oldNarrativeLength: oldNarrative.length,
 				newNarrativeLength: narrative.length,
 				piiFoundBefore: report.piiFindings.length,
@@ -594,7 +908,7 @@ export const redactReport = async (
 export const getReportById = async (
 	req: Request,
 	res: Response,
-	next: NextFunction
+	next: NextFunction,
 ) => {
 	try {
 		const rawId = req.params.id;
@@ -611,7 +925,14 @@ export const getReportById = async (
 				$or: [
 					{ caseId: id },
 					{ caseId: decodedId },
-					{ caseId: { $regex: new RegExp(`^${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
+					{
+						caseId: {
+							$regex: new RegExp(
+								`^${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
+								'i',
+							),
+						},
+					},
 				],
 			};
 		}
@@ -622,14 +943,76 @@ export const getReportById = async (
 
 		const report = await Report.findOne(query)
 			.populate('institutionId', 'slug nameBn category')
-			.select(isStaff ? '' : '-piiFindings -reviewedBy -secretToken')
+			.populate(
+				isStaff
+					? [
+							{ path: 'assignedTo', select: 'name' },
+							{ path: 'moderatorNotes.author', select: 'name' },
+						]
+					: [],
+			)
+			.select(
+				isStaff
+					? '+rawNarrative'
+					: '-piiFindings -reviewedBy -secretToken -rawNarrative -moderatorNote -moderatorNotes -redactionNotes -assignedTo',
+			)
 			.lean();
 
 		if (!report) {
-			throw new ApiError(Constants.HTTP_STATUS.NOT_FOUND, 'Report not found');
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'Report not found',
+			);
 		}
 
 		const transformedReport = transformReportToPublic(report);
+		if (isStaff) {
+			const staff = report as unknown as {
+				assignedTo?: { _id: unknown; name?: string };
+				moderatorNotes?: Array<{
+					_id?: unknown;
+					author?: { name?: string };
+					body: string;
+					at: Date;
+				}>;
+			};
+			transformedReport.rawNarrative =
+				report.rawNarrative || report.narrative || '';
+			transformedReport.assignedTo = staff.assignedTo
+				? {
+						id: String(staff.assignedTo._id),
+						name: staff.assignedTo.name || 'মডারেটর',
+					}
+				: undefined;
+			transformedReport.moderatorNotes = (staff.moderatorNotes || []).map(
+				(note, index) => ({
+					id: String(note._id || index),
+					author: note.author?.name || 'মডারেটর',
+					body: note.body,
+					at: note.at,
+				}),
+			);
+			transformedReport.accused =
+				report.accusedName || report.accusedDesignation
+					? [
+							{
+								nameSubmitted: report.accusedName,
+								designationSubmitted: report.accusedDesignation,
+							},
+						]
+					: [];
+			const evidence = await Evidence.find({ reportId: report._id })
+				.sort({ createdAt: -1 })
+				.lean();
+			transformedReport.evidence = evidence.map((item) => ({
+				id: String(item._id),
+				title: item.originalFilename || 'সংযুক্ত প্রমাণ',
+				type: item.type,
+				visibility: 'private',
+				reviewPath: item.url,
+				detail: Math.ceil(item.fileSize / 1024) + ' KB',
+			}));
+		}
 
 		res.json({
 			data: transformedReport,

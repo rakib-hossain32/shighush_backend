@@ -33,7 +33,7 @@ router.patch(
 router.post(
 	'/:id/assign',
 	authenticate,
-	authorize('report:review'),
+	authorize('user:write'),
 	assignReport
 );
 
