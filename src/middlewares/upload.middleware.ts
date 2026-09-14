@@ -4,23 +4,32 @@ import fs from 'fs';
 import ApiError from '@/utils/ApiError';
 import { Constants } from '@/config/constants';
 
-// Ensure uploads directory exists
-const uploadsDir = path.join(process.cwd(), 'uploads');
-if (!fs.existsSync(uploadsDir)) {
-	fs.mkdirSync(uploadsDir, { recursive: true });
-}
+const isVercel = !!process.env.VERCEL;
 
-// Configure storage
-const storage = multer.diskStorage({
-	destination: (_req, _file, cb) => {
-		cb(null, uploadsDir);
-	},
-	filename: (_req, file, cb) => {
-		const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-		const ext = path.extname(file.originalname);
-		cb(null, `evidence-${uniqueSuffix}${ext}`);
-	},
-});
+// Configure storage based on environment
+let storage: multer.StorageEngine;
+
+if (isVercel) {
+	// Vercel serverless: use memory storage (no writable filesystem)
+	storage = multer.memoryStorage();
+} else {
+	// Local development: use disk storage
+	const uploadsDir = path.join(process.cwd(), 'uploads');
+	if (!fs.existsSync(uploadsDir)) {
+		fs.mkdirSync(uploadsDir, { recursive: true });
+	}
+
+	storage = multer.diskStorage({
+		destination: (_req, _file, cb) => {
+			cb(null, uploadsDir);
+		},
+		filename: (_req, file, cb) => {
+			const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
+			const ext = path.extname(file.originalname);
+			cb(null, `evidence-${uniqueSuffix}${ext}`);
+		},
+	});
+}
 
 // File filter - allow specific types
 const fileFilter = (_req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) => {

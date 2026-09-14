@@ -78,10 +78,9 @@ Desktop.ini
 *.sw?
 *.iml
 
-# Package manager files
+# Package manager files (keep pnpm-lock.yaml for Vercel)
 package-lock.json
 yarn.lock
-pnpm-lock.yaml
 
 # Misc
 *.tgz
@@ -98,3 +97,4 @@ pnpm-lock.yaml
 *.local
 *.log.old
 .history/
+.vercel

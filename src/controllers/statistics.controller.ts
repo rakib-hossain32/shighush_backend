@@ -29,8 +29,9 @@ export const getStatistics = async (
 			}
 		}
 
-		// Base query - only published reports
-		const baseQuery: any = { status: 'published' };
+		// Base query - only published reports by default, or all if scope === 'all'
+		const scope = req.query.scope as string | undefined;
+		const baseQuery: any = scope === 'all' ? {} : { status: 'published' };
 		if (startDate) {
 			baseQuery.publishedAt = { $gte: startDate };
 		}
@@ -116,6 +117,88 @@ export const getStatistics = async (
 			{ $sort: { count: -1 } },
 		]);
 
+		// Get reports by institution
+		const byInstitution = await Report.aggregate([
+			{ $match: { ...baseQuery, institutionName: { $exists: true, $ne: '' } } },
+			{
+				$group: {
+					_id: '$institutionName',
+					count: { $sum: 1 },
+					totalAmount: { $sum: { $ifNull: ['$moneyAmount', 0] } },
+				},
+			},
+			{
+				$project: {
+					_id: 0,
+					name: '$_id',
+					count: 1,
+					totalAmount: 1,
+				},
+			},
+			{ $sort: { count: -1 } },
+			{ $limit: 10 },
+		]);
+
+		// Get reports by accused person or designation
+		const byAccused = await Report.aggregate([
+			{
+				$match: {
+					...baseQuery,
+					$or: [
+						{ accusedName: { $exists: true, $nin: [null, ''] } },
+						{ accusedDesignation: { $exists: true, $nin: [null, ''] } },
+					],
+				},
+			},
+			{
+				$group: {
+					_id: {
+						name: { $ifNull: ['$accusedName', 'নাম অনুল্লিখিত'] },
+						designation: { $ifNull: ['$accusedDesignation', 'পদবী অনুল্লিখিত'] },
+						institution: '$institutionName',
+					},
+					count: { $sum: 1 },
+					totalAmount: { $sum: { $ifNull: ['$moneyAmount', 0] } },
+					category: { $first: '$category' },
+				},
+			},
+			{
+				$project: {
+					_id: 0,
+					name: '$_id.name',
+					designation: '$_id.designation',
+					institution: '$_id.institution',
+					count: 1,
+					totalAmount: 1,
+					category: 1,
+				},
+			},
+			{ $sort: { count: -1 } },
+			{ $limit: 10 },
+		]);
+
+		// Get reports by service
+		const byService = await Report.aggregate([
+			{ $match: { ...baseQuery, serviceName: { $exists: true, $nin: [null, ''] } } },
+			{
+				$group: {
+					_id: '$serviceName',
+					count: { $sum: 1 },
+					totalAmount: { $sum: { $ifNull: ['$moneyAmount', 0] } },
+				},
+			},
+			{
+				$project: {
+					_id: 0,
+					service: '$_id',
+					count: 1,
+					totalAmount: 1,
+				},
+			},
+			{ $sort: { count: -1 } },
+			{ $limit: 10 },
+		]);
+
 		// Get trend data (last 6 months, grouped by month)
 		const sixMonthsAgo = new Date();
 		sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
@@ -174,6 +257,9 @@ export const getStatistics = async (
 			byCategory,
 			byVerification,
 			byArea,
+			byInstitution,
+			byAccused,
+			byService,
 			trend,
 			generatedAt: new Date().toISOString(),
 			period: period || 'all',
