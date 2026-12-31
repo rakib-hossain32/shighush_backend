@@ -150,3 +150,27 @@ export const listInstitutionMentions = async (
 		next(err);
 	}
 };
+
+export const linkInstitutionCandidate = async (
+	req: Request,
+	res: Response,
+	next: NextFunction,
+): Promise<void> => {
+	try {
+		sendResult(res, await institutionService.linkInstitutionCandidate(actorFrom(req), req.body));
+	} catch (err) {
+		next(err);
+	}
+};
+
+export const dismissInstitutionCandidate = async (
+	req: Request,
+	res: Response,
+	next: NextFunction,
+): Promise<void> => {
+	try {
+		sendResult(res, await institutionService.dismissInstitutionCandidate(actorFrom(req), req.body));
+	} catch (err) {
+		next(err);
+	}
+};

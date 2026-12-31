@@ -6,6 +6,8 @@ import Person from '@/modules/people/person.model';
 import { writeAuditLog } from '@/modules/admin/audit.service';
 import {
 	findPersonReports,
+	normalisePersonName,
+	personPublishThresholds,
 	recomputePersonCounts,
 } from '@/modules/people/personLink.service';
 import { moderatorReadScope } from '@/modules/reports/moderationPolicy';
@@ -13,7 +15,10 @@ import { Constants } from '@/shared/config/constants';
 import ApiError from '@/shared/errors/ApiError';
 import type { ActorContext, ServiceResult } from '@/shared/lib/serviceContext';
 import { escapeRegExp, paginationMeta } from '@/shared/lib/pagination';
-import { personCandidates } from '@/modules/candidates/candidates.service';
+import {
+	dismissCandidate,
+	personCandidates,
+} from '@/modules/candidates/candidates.service';
 import Report from '@/modules/reports/report.model';
 import {
 	PUBLIC_REPORT_STATUSES,
@@ -209,6 +214,70 @@ async function resolvePersonInstitutions(
 	return result;
 }
 
+
+type PersonVisibility = (typeof VISIBILITIES)[number];
+
+function isPublicVisibility(value: string | undefined): boolean {
+	return (PUBLIC_NAME_VISIBILITIES as readonly string[]).includes(
+		value ?? '',
+	);
+}
+
+/**
+ * One payload shape for list/detail/create/visibility responses.
+ * `nameVisibility` is the stored state; `isPublicName` is the only
+ * public/private truth a client needs (legacy `redacted` is NOT
+ * public and must never render as official_record). Approver /
+ * attestation / auto-hide internals are Admin-only.
+ */
+function shapePerson<T extends Record<string, unknown>>(
+	person: T,
+	isAdmin: boolean,
+): T & Record<string, unknown> {
+	const {
+		visibilityApprovedBy,
+		visibilityApprovedAt,
+		visibilityAttestationNote,
+		visibilityAutoHiddenAt,
+		visibilityAutoHideReason,
+		...rest
+	} = person as Record<string, unknown>;
+	const reportCount =
+		typeof person.reportCount === 'number' ? person.reportCount : 0;
+	const verifiedCount =
+		typeof person.verifiedCount === 'number' ? person.verifiedCount : 0;
+	return {
+		...rest,
+		isPublicName: isPublicVisibility(
+			person.nameVisibility as string | undefined,
+		),
+		publishSafety: {
+			reportCount,
+			verifiedCount,
+			...personPublishThresholds({ reportCount, verifiedCount }),
+			/** Public transitions require publishAttested:true (server-enforced). */
+			attestationRequiredForPublish: true,
+			...(isAdmin
+				? {
+						approvedBy: visibilityApprovedBy
+							? String(visibilityApprovedBy)
+							: null,
+						approvedAt:
+							visibilityApprovedAt instanceof Date
+								? visibilityApprovedAt.toISOString()
+								: (visibilityApprovedAt ?? null),
+						attestationNote: visibilityAttestationNote ?? null,
+						autoHiddenAt:
+							visibilityAutoHiddenAt instanceof Date
+								? visibilityAutoHiddenAt.toISOString()
+								: (visibilityAutoHiddenAt ?? null),
+						autoHideReason: visibilityAutoHideReason ?? null,
+					}
+				: {}),
+		},
+	} as unknown as T & Record<string, unknown>;
+}
+
 /**
  * List people. Only published / official_record people are public;
  * hidden and legacy-redacted people are Admin-only (Moderators get the
@@ -223,13 +292,36 @@ export async function listPeople(
 	const { page, limit, skip } = query;
 	const filters: Record<string, unknown> = {};
 
+	// An unrecognised visibility filter fails loudly instead of being
+	// silently dropped (which returned the unfiltered registry under
+	// a filtered label). `official_record` filters to exactly the
+	// official-record rows; legacy `redacted` rows are a distinct,
+	// non-public state and never match it.
+	if (
+		query.visibility !== undefined &&
+		query.visibility !== '' &&
+		!normaliseVisibilityFilter(query.visibility)
+	) {
+		throw new ApiError(
+			Constants.HTTP_STATUS.BAD_REQUEST,
+			'অবৈধ visibility মান।',
+			[{ field: 'visibility', message: 'hidden, approved/published, official_record অথবা redacted বেছে নিন' }],
+			true,
+			'VALIDATION_ERROR',
+		);
+	}
+	const requestedVisibility = normaliseVisibilityFilter(query.visibility);
 	if (!isAdmin) {
-		filters.nameVisibility = { $in: [...PUBLIC_NAME_VISIBILITIES] };
-	} else {
-		const visibility = normaliseVisibilityFilter(query.visibility);
-		if (visibility) {
-			filters.nameVisibility = visibility;
-		}
+		// Intersect the request with the public states: asking for
+		// hidden/redacted as a non-Admin returns an honest empty list,
+		// never the public list under a hidden label.
+		filters.nameVisibility = requestedVisibility
+			? isPublicVisibility(requestedVisibility)
+				? requestedVisibility
+				: { $in: [] }
+			: { $in: [...PUBLIC_NAME_VISIBILITIES] };
+	} else if (requestedVisibility) {
+		filters.nameVisibility = requestedVisibility;
 	}
 
 	const search = query.search;
@@ -268,7 +360,7 @@ export async function listPeople(
 
 	const [people, total] = await Promise.all([
 		Person.find(filters)
-			.sort({ reportCount: -1 })
+			.sort({ reportCount: -1, _id: 1 })
 			.skip(skip)
 			.limit(limit)
 			.lean(),
@@ -277,10 +369,16 @@ export async function listPeople(
 
 	const institutionsByPerson = await resolvePersonInstitutions(people);
 	return {
-		data: people.map((person) => ({
-			...person,
-			institution: institutionsByPerson.get(String(person._id)) ?? null,
-		})),
+		data: people.map((person) =>
+			shapePerson(
+				{
+					...person,
+					institution:
+						institutionsByPerson.get(String(person._id)) ?? null,
+				} as Record<string, unknown>,
+				isAdmin,
+			),
+		),
 		meta: paginationMeta(page, limit, total),
 	};
 }
@@ -409,7 +507,7 @@ export async function getPersonBySlug(
 
 	return {
 		data: {
-			...person,
+			...shapePerson(person as Record<string, unknown>, isAdmin),
 			institution: institutionsByPerson.get(String(person._id)) ?? null,
 			metrics,
 			/** 'public' = published+resolved; 'staff' = caller's wider scope. */
@@ -440,6 +538,25 @@ export async function createPerson(
 
 	if (!result.success) {
 		throw validationError(result.error);
+	}
+
+	// Publish safety is server-enforced: a person is ALWAYS created
+	// hidden. Making a name public is a separate attested, threshold-
+	// checked visibility transition — never a create-time field, so a
+	// crafted request cannot publish at create.
+	if (result.data.nameVisibility !== 'hidden') {
+		throw new ApiError(
+			Constants.HTTP_STATUS.BAD_REQUEST,
+			'ব্যক্তির রেকর্ড প্রথমে গোপন (hidden) হিসেবে তৈরি করতে হবে; নাম প্রকাশ পরে নিশ্চয়তাসহ visibility পরিবর্তনে হবে।',
+			[
+				{
+					field: 'nameVisibility',
+					message: 'তৈরির সময় শুধু hidden গ্রহণযোগ্য',
+				},
+			],
+			true,
+			'PERSON_PUBLISH_AT_CREATE_FORBIDDEN',
+		);
 	}
 
 	const name = (result.data.name ?? result.data.fullName) as string;
@@ -497,16 +614,34 @@ export async function createPerson(
 		action: 'person:create',
 		targetType: 'person',
 		targetId: person._id.toString(),
-		details: { slug: person.slug, name: person.name },
+		details: { slug: person.slug, name: person.name, nameVisibility: 'hidden' },
 		ipAddress: actor.ipAddress,
 		userAgent: actor.userAgent,
 	});
 
-	return { status: Constants.HTTP_STATUS.CREATED, data: refreshed ?? person };
+	return {
+		status: Constants.HTTP_STATUS.CREATED,
+		data: shapePerson(
+			(refreshed ?? person.toObject()) as Record<string, unknown>,
+			true,
+		),
+	};
 }
 
 /**
- * Update person visibility (ADMIN only)
+ * Update person visibility (ADMIN only, person:write).
+ *
+ * Publish safety is enforced HERE, not only in the admin UI:
+ *  - moving to a public state (`published` / `official_record`) from a
+ *    different state requires an explicit attestation
+ *    (`publishAttested: true`, alias `attested`), recorded with the
+ *    actor, timestamp, optional note and the supporting counts;
+ *  - `published` requires ≥1 published supporting report and
+ *    `official_record` ≥1 published verified report (fresh counts);
+ *  - hiding is always allowed (fail-closed direction);
+ *  - audit details carry from → to + attestation + counts.
+ * A same-state request is an idempotent no-op (no new disclosure, so
+ * no attestation is demanded and nothing is audited).
  */
 export async function updatePersonVisibility(
 	actor: ActorContext,
@@ -532,6 +667,11 @@ export async function updatePersonVisibility(
 		.object({
 			nameVisibility: visibilityInput.optional(),
 			visibility: visibilityInput.optional(),
+			/** Canonical attestation flag for a public transition. */
+			publishAttested: z.boolean().optional(),
+			/** Alias accepted for clients that name it generically. */
+			attested: z.boolean().optional(),
+			attestationNote: z.string().trim().max(1000).optional(),
 		})
 		.strict()
 		.refine((value) => value.nameVisibility || value.visibility, {
@@ -542,13 +682,90 @@ export async function updatePersonVisibility(
 		throw validationError(parsed.error);
 	}
 	const nameVisibility = (parsed.data.nameVisibility ??
-		parsed.data.visibility) as (typeof VISIBILITIES)[number];
+		parsed.data.visibility) as PersonVisibility;
+	const attested =
+		parsed.data.publishAttested === true || parsed.data.attested === true;
 
+	const existing = await Person.findById(resolvedId).lean();
+	if (!existing) {
+		throw new ApiError(
+			Constants.HTTP_STATUS.NOT_FOUND,
+			'ব্যক্তির তথ্য পাওয়া যায়নি।',
+			true,
+			true,
+			'NOT_FOUND',
+		);
+	}
+	const from = existing.nameVisibility as PersonVisibility;
+
+	if (from === nameVisibility) {
+		return {
+			data: shapePerson(existing as Record<string, unknown>, true),
+		};
+	}
+
+	// Fresh supporting counts before any public transition (also
+	// auto-hides a currently-public name that has fallen below
+	// threshold, which is the correct starting state to judge from).
+	const counts = await recomputePersonCounts(resolvedId, actor.user!.id);
+	const current = counts.autoHidden ? 'hidden' : from;
+	const thresholds = personPublishThresholds(counts);
+
+	if (isPublicVisibility(nameVisibility)) {
+		if (!attested) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'নাম প্রকাশের আগে নিশ্চয়তা (publishAttested) দিতে হবে: যাচাই, আপিলের সুযোগ ও ব্যক্তিগত তথ্য পরীক্ষা সম্পন্ন হয়েছে।',
+				[
+					{
+						field: 'publishAttested',
+						message: 'নাম প্রকাশের নিশ্চয়তা আবশ্যক',
+					},
+				],
+				true,
+				'PERSON_PUBLISH_ATTESTATION_REQUIRED',
+			);
+		}
+		const meets =
+			nameVisibility === 'official_record'
+				? thresholds.meetsOfficialRecordThreshold
+				: thresholds.meetsPublishThreshold;
+		if (!meets) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.CONFLICT,
+				nameVisibility === 'official_record'
+					? 'সরকারি নথির ভিত্তিতে নাম প্রকাশের জন্য অন্তত একটি প্রকাশিত যাচাইকৃত নথি থাকতে হবে।'
+					: 'নাম প্রকাশের জন্য অন্তত একটি প্রকাশিত সহায়ক নথি থাকতে হবে।',
+				[
+					{
+						field: 'nameVisibility',
+						message: `প্রকাশিত নথি ${counts.reportCount}টি, যাচাইকৃত ${counts.verifiedCount}টি — প্রয়োজনীয় সীমা পূরণ হয়নি`,
+					},
+				],
+				true,
+				'PERSON_PUBLISH_THRESHOLD_NOT_MET',
+			);
+		}
+	}
+
+	const attestedAt = new Date();
 	const person = await Person.findByIdAndUpdate(
 		resolvedId,
-		{ nameVisibility },
+		{
+			nameVisibility,
+			...(isPublicVisibility(nameVisibility)
+				? {
+						visibilityApprovedBy: new Types.ObjectId(actor.user!.id),
+						visibilityApprovedAt: attestedAt,
+						visibilityAttestationNote:
+							parsed.data.attestationNote || undefined,
+						visibilityAutoHiddenAt: undefined,
+						visibilityAutoHideReason: undefined,
+					}
+				: {}),
+		},
 		{ new: true, runValidators: true },
-	);
+	).lean();
 
 	if (!person) {
 		throw new ApiError(
@@ -560,19 +777,34 @@ export async function updatePersonVisibility(
 		);
 	}
 
-	await recomputePersonCounts(person._id);
 	await writeAuditLog({
 		userId: actor.user!.id,
 		action: 'person:visibility_change',
 		targetType: 'person',
-		targetId: person._id.toString(),
-		details: { nameVisibility },
+		targetId: String(person._id),
+		details: {
+			from: current,
+			to: nameVisibility,
+			nameVisibility,
+			reportCount: counts.reportCount,
+			verifiedCount: counts.verifiedCount,
+			...(isPublicVisibility(nameVisibility)
+				? {
+						attestation: {
+							attested: true,
+							attestedBy: actor.user!.id,
+							attestedAt: attestedAt.toISOString(),
+							note: parsed.data.attestationNote ?? null,
+						},
+					}
+				: {}),
+		},
 		ipAddress: actor.ipAddress,
 		userAgent: actor.userAgent,
 	});
 
 	return {
-		data: person,
+		data: shapePerson(person as Record<string, unknown>, true),
 	};
 }
 
@@ -595,4 +827,138 @@ export async function listPersonCandidates(
 		excludeNames: existing.map((person) => person.name),
 	});
 	return result;
+}
+
+const personCandidateLinkSchema = z
+	.object({
+		name: z.string().trim().min(1).max(200),
+		designation: z.string().trim().max(200).optional(),
+		personId: z.string().trim().min(1).max(100),
+	})
+	.strict();
+
+/**
+ * POST /people/candidates/link (Admin) — merge a candidate name variant
+ * into an existing registry record. Reports in the candidate group
+ * (name + designation) get the canonical accusedName (and the record's
+ * designation, when it has one) so person↔report matching and counters
+ * include them; the original variant + case IDs are kept in the audit
+ * details. The public narrative is never touched.
+ */
+export async function linkPersonCandidate(
+	actor: ActorContext,
+	body: unknown,
+): Promise<ServiceResult> {
+	const parsed = personCandidateLinkSchema.safeParse(body);
+	if (!parsed.success) throw validationError(parsed.error);
+	const { name, designation, personId } = parsed.data;
+	const person = Types.ObjectId.isValid(personId)
+		? await Person.findById(personId)
+		: await Person.findOne({ slug: personId.toLowerCase() });
+	if (!person) {
+		throw new ApiError(
+			Constants.HTTP_STATUS.NOT_FOUND,
+			'বেছে নেওয়া ব্যক্তি-রেকর্ডটি পাওয়া যায়নি।',
+			true,
+			true,
+			'PERSON_NOT_FOUND',
+		);
+	}
+	const pattern = `^\\s*${escapeRegExp(name.trim()).replace(/\s+/g, '\\s+')}\\s*$`;
+	const rows = await Report.find({
+		accusedName: { $regex: pattern, $options: 'i' },
+	})
+		.select('_id caseId accusedName accusedDesignation')
+		.limit(5000)
+		.lean();
+	const wantedDesignation = designation?.trim()
+		? normalisePersonName(designation)
+		: undefined;
+	const matched = rows.filter(
+		(r) =>
+			normalisePersonName(r.accusedName) === normalisePersonName(name) &&
+			(wantedDesignation === undefined ||
+				normalisePersonName(r.accusedDesignation) === wantedDesignation),
+	);
+	if (matched.length > 0) {
+		await Report.updateMany(
+			{ _id: { $in: matched.map((r) => r._id) } },
+			{
+				$set: {
+					accusedName: person.name,
+					...(person.designation
+						? { accusedDesignation: person.designation }
+						: {}),
+				},
+			},
+		);
+		await recomputePersonCounts(person._id);
+	}
+	const caseIds = matched.map((r) => r.caseId);
+	await writeAuditLog({
+		userId: actor.user!.id,
+		action: 'person:candidate_link',
+		targetType: 'person',
+		targetId: person._id.toString(),
+		details: {
+			candidateName: name,
+			candidateDesignation: designation ?? null,
+			name: person.name,
+			slug: person.slug,
+			linkedReports: caseIds.length,
+			caseIds: caseIds.slice(0, 20),
+		},
+		ipAddress: actor.ipAddress,
+		userAgent: actor.userAgent,
+	});
+	return {
+		data: {
+			personId: person._id.toString(),
+			personName: person.name,
+			linkedReports: caseIds.length,
+			caseIds: caseIds.slice(0, 20),
+		},
+		message:
+			caseIds.length > 0
+				? `${caseIds.length}টি রিপোর্ট ব্যক্তি-রেকর্ডটির সঙ্গে যুক্ত হয়েছে।`
+				: 'এই নামে যুক্ত করার মতো রিপোর্ট পাওয়া যায়নি।',
+	};
+}
+
+const personCandidateDismissSchema = z
+	.object({
+		name: z.string().trim().min(1).max(200),
+		designation: z.string().trim().max(200).optional(),
+		reason: z.string().trim().max(500).optional(),
+	})
+	.strict();
+
+/** POST /people/candidates/dismiss (Admin) — junk name leaves the queue. */
+export async function dismissPersonCandidate(
+	actor: ActorContext,
+	body: unknown,
+): Promise<ServiceResult> {
+	const parsed = personCandidateDismissSchema.safeParse(body);
+	if (!parsed.success) throw validationError(parsed.error);
+	const result = await dismissCandidate({
+		kind: 'person',
+		name: parsed.data.name,
+		extra: parsed.data.designation,
+		reason: parsed.data.reason,
+		dismissedBy: actor.user!.id,
+	});
+	await writeAuditLog({
+		userId: actor.user!.id,
+		action: 'person:candidate_dismiss',
+		targetType: 'person',
+		targetId: actor.user!.id,
+		details: {
+			candidateName: parsed.data.name,
+			candidateDesignation: parsed.data.designation ?? null,
+			reason: parsed.data.reason ?? null,
+		},
+		ipAddress: actor.ipAddress,
+		userAgent: actor.userAgent,
+	});
+	return { data: result, message: 'candidate নামটি বাতিল করা হয়েছে।' };
 }

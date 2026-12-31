@@ -17,6 +17,7 @@ import {
 } from '@/shared/domain/enums';
 import { escapeRegExp, paginationMeta } from '@/shared/lib/pagination';
 import { applyReportAction } from '@/modules/reports/reportAction.service';
+import { can } from '@/modules/auth/auth.middleware';
 import { notifyAdminNewAppealOrFlag } from '@/modules/notifications/mail.service';
 
 /**
@@ -110,10 +111,22 @@ interface FlagLike {
 		_id?: unknown;
 		caseId?: string;
 		title?: string;
+		category?: string;
+		institutionName?: string;
+		status?: string;
 	};
 }
 
-function transformFlag(flag: FlagLike) {
+/**
+ * Suggestion only — shown to staff so the consequence is visible
+ * before they choose. It is NEVER applied silently: an actioned flag
+ * must carry an explicit reportAction (see updateFlagStatus).
+ */
+function suggestedReportAction(reason: FlagReason): ReportAction {
+	return reason === 'privacy_leak' ? 'remove' : 'redact_review';
+}
+
+function transformFlag(flag: FlagLike, actorRole?: 'Admin' | 'Moderator') {
 	const report =
 		flag.reportDoc ??
 		(flag.reportId &&
@@ -127,7 +140,23 @@ function transformFlag(flag: FlagLike) {
 			? String(report._id)
 			: String(flag.reportId ?? ''),
 		reportSlug: report?.caseId || flag.caseId || '',
+		caseId: report?.caseId || flag.caseId || '',
 		reportTitle: report?.title || '',
+		reportCategory: report?.category,
+		institutionName: report?.institutionName,
+		/** Current report status, so staff see the effect before deciding. */
+		reportStatus: report?.status,
+		suggestedReportAction: suggestedReportAction(
+			normaliseFlagReason(flag.reason) ?? 'other',
+		),
+		/** Options THIS actor may choose (remove = Admin-only). */
+		reportActionOptions:
+			actorRole && !can(actorRole, 'report:remove')
+				? REPORT_ACTIONS.filter((action) => action !== 'remove')
+				: [...REPORT_ACTIONS],
+		canRemoveReport: actorRole
+			? can(actorRole, 'report:remove')
+			: undefined,
 		reason: normaliseFlagReason(flag.reason) ?? 'other',
 		detail: flag.details || '',
 		details: flag.details || '',
@@ -305,6 +334,7 @@ export async function listFlags(
 							title: 1,
 							category: 1,
 							institutionName: 1,
+							status: 1,
 							assignedTo: 1,
 						},
 					},
@@ -346,7 +376,7 @@ export async function listFlags(
 	const total = (result?.total?.[0]?.count as number | undefined) ?? 0;
 
 	return {
-		data: flags.map(transformFlag),
+		data: flags.map((flag) => transformFlag(flag, user.role)),
 		meta: paginationMeta(page, limit, total),
 	};
 }
@@ -367,7 +397,7 @@ export async function getFlagById(
 		user,
 	);
 	return {
-		data: transformFlag(flag as unknown as FlagLike),
+		data: transformFlag(flag as unknown as FlagLike, user.role),
 	};
 }
 
@@ -380,16 +410,6 @@ const updateFlagSchema = z
 		reportAction: z.enum(REPORT_ACTIONS).optional(),
 	})
 	.strict();
-
-function defaultReportAction(
-	reason: FlagReason,
-	status: FlagStatus,
-): ReportAction {
-	if (status !== 'actioned') return 'none';
-	// Privacy leaks come down immediately; other actioned flags go back
-	// through redaction review before any re-publication.
-	return reason === 'privacy_leak' ? 'remove' : 'redact_review';
-}
 
 /** Decide flag (staff, assignment-scoped). Final states are terminal. */
 export async function updateFlagStatus(
@@ -413,6 +433,22 @@ export async function updateFlagStatus(
 			'VALIDATION_ERROR',
 		);
 	}
+	if (status === 'actioned' && !parsed.data.reportAction) {
+		// No silent default (parity with appeals): actioning a flag
+		// used to remove/unpublish the report by reason alone.
+		throw new ApiError(
+			Constants.HTTP_STATUS.BAD_REQUEST,
+			'ফ্ল্যাগ কার্যকর হলে নথির কী হবে তা বেছে নিন (reportAction: remove / redact_review / none)।',
+			[
+				{
+					field: 'reportAction',
+					message: 'নথির উপর প্রভাব স্পষ্টভাবে বেছে নিন',
+				},
+			],
+			true,
+			'REPORT_ACTION_REQUIRED',
+		);
+	}
 
 	const flag = await Flag.findById(id);
 	if (!flag) throw notFound();
@@ -430,8 +466,31 @@ export async function updateFlagStatus(
 	}
 	flag.reason = normaliseFlagReason(flag.reason) ?? 'other';
 
-	const reportAction =
-		parsed.data.reportAction ?? defaultReportAction(flag.reason, status);
+	// Removal bypass guard: flag:handle is held by Moderators, but
+	// removing a published report requires report:remove (Admin).
+	if (
+		status === 'actioned' &&
+		parsed.data.reportAction === 'remove' &&
+		!can(user.role, 'report:remove')
+	) {
+		throw new ApiError(
+			Constants.HTTP_STATUS.FORBIDDEN,
+			'প্রকাশিত নথি সরানো (remove) শুধু অ্যাডমিন করতে পারবেন। মডারেটর হিসেবে redact_review বেছে নিন অথবা অ্যাডমিনকে জানান।',
+			[
+				{
+					field: 'reportAction',
+					message: 'remove-এর জন্য report:remove অনুমতি প্রয়োজন',
+				},
+			],
+			true,
+			'REPORT_REMOVE_FORBIDDEN',
+		);
+	}
+
+	const reportAction: ReportAction =
+		status === 'actioned'
+			? (parsed.data.reportAction as ReportAction)
+			: 'none';
 
 	const reportEffect =
 		status === 'actioned'
@@ -439,13 +498,15 @@ export async function updateFlagStatus(
 					reportId: flag.reportId,
 					action: reportAction,
 					actorId: user.id,
+					actorRole: user.role,
 					source: 'flag',
 				})
 			: null;
 
 	flag.status = status;
 	flag.reviewedBy = new Types.ObjectId(user.id);
-	flag.reviewNotes = reviewNotes;
+	// A later transition without a note must not wipe the earlier one.
+	if (reviewNotes !== undefined) flag.reviewNotes = reviewNotes;
 	if (status === 'actioned') flag.reportAction = reportAction;
 	await flag.save();
 
@@ -454,14 +515,23 @@ export async function updateFlagStatus(
 		action: 'flag:status_change',
 		targetType: 'flag',
 		targetId: flag._id.toString(),
-		details: { status, reportAction, reportEffect },
+		details: {
+			status,
+			reason: flag.reason,
+			caseId: flag.caseId,
+			// Explicit staff choice, never a silent default.
+			reportAction,
+			reportActionExplicit: status === 'actioned',
+			reportEffect,
+			reviewNotes: flag.reviewNotes,
+		},
 		ipAddress: actor.ipAddress,
 		userAgent: actor.userAgent,
 	});
 
 	return {
 		data: {
-			...transformFlag(flag.toObject() as unknown as FlagLike),
+			...transformFlag(flag.toObject() as unknown as FlagLike, user.role),
 			reportEffect,
 		},
 	};

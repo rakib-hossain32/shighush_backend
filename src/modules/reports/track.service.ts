@@ -118,8 +118,15 @@ async function trackPayload(report: TrackReport) {
 		messages,
 		/** Latest moderator → reporter message body, or null. */
 		reporterMessage: latestModeratorMessage(report.reporterMessages),
-		/** True when the token holder may add information right now. */
-		canReply: canReporterReply(report.status),
+		/**
+		 * True when the token holder may add information right now:
+		 * the status must allow replies AND (inbox opted in, or staff
+		 * explicitly asked via needs_info — the one opt-out exception).
+		 */
+		canReply:
+			canReporterReply(report.status) &&
+			(Boolean(report.enableAnonymousInbox) ||
+				report.status === 'needs_info'),
 		/** True when a public appeal may be filed for this case. */
 		appealEligible,
 		appeal: {
@@ -201,6 +208,18 @@ export async function replyToCase(
 			true,
 			true,
 			'REPORT_CLOSED',
+		);
+	}
+	// Opt-out enforcement, mirrored on the staff side: with the inbox
+	// off the reporter cannot open a general thread either. Answering
+	// an explicit needs_info question remains possible.
+	if (!report.enableAnonymousInbox && report.status !== 'needs_info') {
+		throw new ApiError(
+			403,
+			'জমা দেওয়ার সময় গোপন ইনবক্স বন্ধ রাখা হয়েছিল, তাই এখান থেকে বার্তা পাঠানো যাবে না। অবস্থার পরিবর্তন সময়রেখায় দেখা যাবে।',
+			true,
+			true,
+			'INBOX_DISABLED',
 		);
 	}
 	report.reporterMessages = report.reporterMessages ?? [];

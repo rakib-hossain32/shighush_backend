@@ -24,8 +24,13 @@ import { Constants } from '@/shared/config/constants';
 import ApiError from '@/shared/errors/ApiError';
 import type { ActorContext, ServiceResult } from '@/shared/lib/serviceContext';
 import { escapeRegExp, paginationMeta } from '@/shared/lib/pagination';
-import { liveInstitutionCounts } from '@/modules/institutions/institutionLink.service';
 import {
+	liveInstitutionCounts,
+	normaliseName,
+	recomputeInstitutionCounts,
+} from '@/modules/institutions/institutionLink.service';
+import {
+	dismissCandidate,
 	institutionCandidates,
 	institutionMentions,
 } from '@/modules/candidates/candidates.service';
@@ -143,6 +148,24 @@ const createInstitutionSchema = z
 			)
 			.optional(),
 		status: z.enum(['active', 'archived']).optional(),
+	})
+	.strict();
+
+/**
+ * Create-from-candidate extras: the candidate's original name/area and
+ * the case IDs shown in the queue. When the Admin edits nameBn while
+ * creating, the original candidate name (and explicit case IDs) still
+ * link the reports that named it. These fields are consumed by the
+ * linker and never stored on the institution.
+ */
+const createInstitutionWithCandidateSchema = createInstitutionSchema
+	.extend({
+		candidateName: z.string().trim().min(1).max(200).optional(),
+		candidateArea: z.string().trim().max(100).optional(),
+		candidateCaseIds: z
+			.array(z.string().trim().min(1).max(40))
+			.max(100)
+			.optional(),
 	})
 	.strict();
 
@@ -434,7 +457,7 @@ export async function createInstitution(
 	actor: ActorContext,
 	body: unknown,
 ): Promise<ServiceResult> {
-	const result = createInstitutionSchema.safeParse(body);
+	const result = createInstitutionWithCandidateSchema.safeParse(body);
 
 	if (!result.success) {
 		throw validationError(result.error);
@@ -457,19 +480,89 @@ export async function createInstitution(
 		slug = `${slug}-${randomBytes(3).toString('hex')}`;
 	}
 
-	const institution = await Institution.create({ ...result.data, slug });
+	const {
+		candidateName,
+		candidateArea,
+		candidateCaseIds,
+		...institutionData
+	} = result.data;
+	const institution = await Institution.create({
+		...institutionData,
+		slug,
+	});
+
+	// Creating from a candidate must join the reports that named it —
+	// otherwise the candidate vanishes (name now matches the registry)
+	// while its reports stay unlinked and invisible in the metrics.
+	// Link by every name the reports may carry (nameBn, nameEn and the
+	// original candidate name when the Admin edited it), scoped to the
+	// candidate area when given, plus any explicit candidate case IDs.
+	const linkNames = [
+		...new Set(
+			[institution.nameBn, institution.nameEn, candidateName]
+				.map((name) => name?.trim())
+				.filter((name): name is string => Boolean(name)),
+		),
+	];
+	const linked = new Set<string>();
+	for (const name of linkNames) {
+		for (const caseId of await linkUnlinkedReportsByName({
+			name,
+			area: candidateArea,
+			institutionId: institution._id,
+		})) {
+			linked.add(caseId);
+		}
+	}
+	if (candidateCaseIds && candidateCaseIds.length > 0) {
+		const rows = await Report.find({
+			caseId: { $in: candidateCaseIds },
+			$or: [
+				{ institutionId: { $exists: false } },
+				{ institutionId: null },
+			],
+		})
+			.select('_id caseId')
+			.lean();
+		if (rows.length > 0) {
+			await Report.updateMany(
+				{ _id: { $in: rows.map((row) => row._id) } },
+				{ $set: { institutionId: institution._id } },
+			);
+			await recomputeInstitutionCounts(institution._id);
+			for (const row of rows) linked.add(row.caseId);
+		}
+	}
+	const linkedCaseIds = [...linked];
 
 	await writeAuditLog({
 		userId: actor.user!.id,
 		action: 'institution:create',
 		targetType: 'institution',
 		targetId: institution._id.toString(),
-		details: { slug: institution.slug, nameBn: institution.nameBn },
+		details: {
+			slug: institution.slug,
+			nameBn: institution.nameBn,
+			candidateName: candidateName ?? null,
+			linkedReports: linkedCaseIds.length,
+			linkedCaseIds: linkedCaseIds.slice(0, 20),
+		},
 		ipAddress: actor.ipAddress,
 		userAgent: actor.userAgent,
 	});
 
-	return { status: Constants.HTTP_STATUS.CREATED, data: institution };
+	return {
+		status: Constants.HTTP_STATUS.CREATED,
+		data: {
+			...institution.toObject(),
+			linkedReportCount: linkedCaseIds.length,
+			linkedCaseIds: linkedCaseIds.slice(0, 100),
+		},
+		message:
+			linkedCaseIds.length > 0
+				? `প্রতিষ্ঠান যোগ হয়েছে এবং ${linkedCaseIds.length}টি রিপোর্ট যুক্ত হয়েছে।`
+				: undefined,
+	};
 }
 
 /**
@@ -655,4 +748,143 @@ export async function listInstitutionMentions(
 	const search = query.search;
 	const result = await institutionMentions({ search, page, limit });
 	return result;
+}
+
+/**
+ * Link every still-unlinked report carrying this candidate name (and, when
+ * given, this area — candidates are grouped name+area, so a same-named
+ * office in another union is a different decision) to an institution.
+ * Returns the linked case IDs. Original free-text name is kept on the
+ * report as evidence; only institutionId is set.
+ */
+async function linkUnlinkedReportsByName(input: {
+	name: string;
+	area?: string;
+	institutionId: Types.ObjectId;
+}): Promise<string[]> {
+	const pattern = `^\\s*${escapeRegExp(input.name.trim()).replace(/\s+/g, '\\s+')}\\s*$`;
+	const rows = await Report.find({
+		$or: [{ institutionId: { $exists: false } }, { institutionId: null }],
+		institutionNameUnknown: { $ne: true },
+		institutionName: { $regex: pattern, $options: 'i' },
+	})
+		.select('_id caseId institutionName area')
+		.limit(5000)
+		.lean();
+	const wantedName = normaliseName(input.name);
+	const wantedArea = input.area?.trim() ? normaliseName(input.area) : undefined;
+	const matched = rows.filter(
+		(r) =>
+			normaliseName(r.institutionName) === wantedName &&
+			(wantedArea === undefined || normaliseName(r.area) === wantedArea),
+	);
+	if (matched.length > 0) {
+		await Report.updateMany(
+			{ _id: { $in: matched.map((r) => r._id) } },
+			{ $set: { institutionId: input.institutionId } },
+		);
+		await recomputeInstitutionCounts(input.institutionId);
+	}
+	return matched.map((r) => r.caseId);
+}
+
+const candidateLinkSchema = z
+	.object({
+		name: z.string().trim().min(1).max(200),
+		area: z.string().trim().max(100).optional(),
+		institutionId: z.string().trim().min(1).max(100),
+	})
+	.strict();
+
+/** POST /institutions/candidates/link (Admin) — merge candidate into existing. */
+export async function linkInstitutionCandidate(
+	actor: ActorContext,
+	body: unknown,
+): Promise<ServiceResult> {
+	const parsed = candidateLinkSchema.safeParse(body);
+	if (!parsed.success) throw validationError(parsed.error);
+	const { name, area, institutionId } = parsed.data;
+	const institution = Types.ObjectId.isValid(institutionId)
+		? await Institution.findById(institutionId)
+		: await Institution.findOne({ slug: institutionId.toLowerCase() });
+	if (!institution) {
+		throw new ApiError(
+			Constants.HTTP_STATUS.NOT_FOUND,
+			'বেছে নেওয়া প্রতিষ্ঠানটি পাওয়া যায়নি।',
+			true,
+			true,
+			'INSTITUTION_NOT_FOUND',
+		);
+	}
+	const caseIds = await linkUnlinkedReportsByName({
+		name,
+		area,
+		institutionId: institution._id,
+	});
+	await writeAuditLog({
+		userId: actor.user!.id,
+		action: 'institution:candidate_link',
+		targetType: 'institution',
+		targetId: institution._id.toString(),
+		details: {
+			candidateName: name,
+			area: area ?? null,
+			nameBn: institution.nameBn,
+			slug: institution.slug,
+			linkedReports: caseIds.length,
+			caseIds: caseIds.slice(0, 20),
+		},
+		ipAddress: actor.ipAddress,
+		userAgent: actor.userAgent,
+	});
+	return {
+		data: {
+			institutionId: institution._id.toString(),
+			institutionName: institution.nameBn,
+			linkedReports: caseIds.length,
+			caseIds: caseIds.slice(0, 20),
+		},
+		message:
+			caseIds.length > 0
+				? `${caseIds.length}টি রিপোর্ট প্রতিষ্ঠানটির সঙ্গে যুক্ত হয়েছে।`
+				: 'এই নামে যুক্ত করার মতো অসংযুক্ত রিপোর্ট পাওয়া যায়নি।',
+	};
+}
+
+const candidateDismissSchema = z
+	.object({
+		name: z.string().trim().min(1).max(200),
+		area: z.string().trim().max(100).optional(),
+		reason: z.string().trim().max(500).optional(),
+	})
+	.strict();
+
+/** POST /institutions/candidates/dismiss (Admin) — junk name leaves queue. */
+export async function dismissInstitutionCandidate(
+	actor: ActorContext,
+	body: unknown,
+): Promise<ServiceResult> {
+	const parsed = candidateDismissSchema.safeParse(body);
+	if (!parsed.success) throw validationError(parsed.error);
+	const result = await dismissCandidate({
+		kind: 'institution',
+		name: parsed.data.name,
+		extra: parsed.data.area,
+		reason: parsed.data.reason,
+		dismissedBy: actor.user!.id,
+	});
+	await writeAuditLog({
+		userId: actor.user!.id,
+		action: 'institution:candidate_dismiss',
+		targetType: 'institution',
+		targetId: actor.user!.id,
+		details: {
+			candidateName: parsed.data.name,
+			area: parsed.data.area ?? null,
+			reason: parsed.data.reason ?? null,
+		},
+		ipAddress: actor.ipAddress,
+		userAgent: actor.userAgent,
+	});
+	return { data: result, message: 'candidate নামটি বাতিল করা হয়েছে।' };
 }

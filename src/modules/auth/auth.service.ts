@@ -56,7 +56,10 @@ function validationError(error: z.ZodError): ApiError {
 }
 
 /** POST /auth/login — inactive accounts get the same error as bad credentials. */
-export async function login(body: unknown): Promise<ServiceResult> {
+export async function login(
+	body: unknown,
+	actor?: ActorContext,
+): Promise<ServiceResult> {
 	const result = loginSchema.safeParse(body);
 	if (!result.success) throw validationError(result.error);
 	const { email, password } = result.data;
@@ -68,6 +71,23 @@ export async function login(body: unknown): Promise<ServiceResult> {
 		? await user.comparePassword(password)
 		: await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
 	if (!user || !isMatch || user.isActive === false) {
+		// Audit failed sign-ins against a real account (Admin-only trail).
+		// Unknown emails have no userId to attach and are not recorded, so
+		// the log cannot be used to enumerate accounts. Never log password.
+		if (user) {
+			await writeAuditLog({
+				userId: user._id.toString(),
+				action: 'auth:login_failed',
+				targetType: 'user',
+				targetId: user._id.toString(),
+				details: {
+					email: user.email,
+					reason: user.isActive === false ? 'inactive' : 'bad_password',
+				},
+				ipAddress: actor?.ipAddress,
+				userAgent: actor?.userAgent,
+			});
+		}
 		throw new ApiError(
 			Constants.HTTP_STATUS.UNAUTHORIZED,
 			'ইমেইল বা পাসওয়ার্ড সঠিক নয়।',
@@ -79,6 +99,16 @@ export async function login(body: unknown): Promise<ServiceResult> {
 
 	user.lastLoginAt = new Date();
 	await user.save();
+
+	await writeAuditLog({
+		userId: user._id.toString(),
+		action: 'auth:login',
+		targetType: 'user',
+		targetId: user._id.toString(),
+		details: { email: user.email, role: user.role },
+		ipAddress: actor?.ipAddress,
+		userAgent: actor?.userAgent,
+	});
 
 	const token = generateToken({
 		id: user._id.toString(),
@@ -113,6 +143,15 @@ export async function logout(actor: ActorContext): Promise<ServiceResult> {
 		{ _id: actor.user!.id },
 		{ $inc: { tokenVersion: 1 } },
 	);
+	await writeAuditLog({
+		userId: actor.user!.id,
+		action: 'auth:logout',
+		targetType: 'user',
+		targetId: actor.user!.id,
+		details: {},
+		ipAddress: actor.ipAddress,
+		userAgent: actor.userAgent,
+	});
 	return { data: null, message: 'লগআউট হয়েছে।' };
 }
 

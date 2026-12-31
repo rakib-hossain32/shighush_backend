@@ -3,6 +3,7 @@ import Person from '@/modules/people/person.model';
 import Report from '@/modules/reports/report.model';
 import { escapeRegExp } from '@/shared/lib/pagination';
 import { normaliseName } from '@/modules/institutions/institutionLink.service';
+import { writeAuditLog } from '@/modules/admin/audit.service';
 
 /**
  * Person ↔ report matching and counters.
@@ -108,24 +109,88 @@ export async function findPersonReports(
 	});
 }
 
-/** Recompute stored counters from published matching reports. */
+/**
+ * Publish-safety thresholds (server-enforced, see person.service):
+ * a name may be public (`published`) only while at least one
+ * PUBLISHED report supports it, and `official_record` only while at
+ * least one published report is verified above `unverified`.
+ */
+export function personPublishThresholds(counts: {
+	reportCount: number;
+	verifiedCount: number;
+}): { meetsPublishThreshold: boolean; meetsOfficialRecordThreshold: boolean } {
+	return {
+		meetsPublishThreshold: counts.reportCount >= 1,
+		meetsOfficialRecordThreshold: counts.verifiedCount >= 1,
+	};
+}
+
+/**
+ * Recompute stored counters from published matching reports.
+ *
+ * Auto-hide: if a public name drops below its threshold (its last
+ * supporting published report was removed / returned to review /
+ * resolved / rejected), it is hidden again in the same recompute —
+ * a published name must never outlive all supporting published
+ * reports. The reason is stamped on the record; when the caller
+ * knows the acting staff member, the auto-hide is also audited.
+ */
 export async function recomputePersonCounts(
 	personId: Types.ObjectId | string,
-): Promise<void> {
-	const person = await Person.findById(personId).select('name designation').lean();
-	if (!person) return;
+	actorId?: string,
+): Promise<{ reportCount: number; verifiedCount: number; autoHidden: boolean }> {
+	const person = await Person.findById(personId)
+		.select('name designation nameVisibility')
+		.lean();
+	if (!person) return { reportCount: 0, verifiedCount: 0, autoHidden: false };
 	const published = await matchingReports(person, { status: 'published' }, 1000);
+	const reportCount = published.length;
+	const verifiedCount = published.filter(
+		(report) => report.verificationLevel !== 'unverified',
+	).length;
+	const thresholds = personPublishThresholds({ reportCount, verifiedCount });
+	const autoHide =
+		(person.nameVisibility === 'published' &&
+			!thresholds.meetsPublishThreshold) ||
+		(person.nameVisibility === 'official_record' &&
+			!thresholds.meetsOfficialRecordThreshold);
+	const autoHideReason = autoHide
+		? `সহায়ক প্রকাশিত নথি আর নেই (প্রকাশিত ${reportCount}টি, যাচাইকৃত ${verifiedCount}টি) — নাম স্বয়ংক্রিয়ভাবে গোপন করা হয়েছে।`
+		: undefined;
 	await Person.updateOne(
 		{ _id: person._id },
 		{
 			$set: {
-				reportCount: published.length,
-				verifiedCount: published.filter(
-					(report) => report.verificationLevel !== 'unverified',
-				).length,
+				reportCount,
+				verifiedCount,
+				...(autoHide
+					? {
+							nameVisibility: 'hidden',
+							visibilityAutoHiddenAt: new Date(),
+							visibilityAutoHideReason: autoHideReason,
+						}
+					: {}),
 			},
 		},
 	);
+	if (autoHide && actorId) {
+		await writeAuditLog({
+			userId: actorId,
+			action: 'person:visibility_change',
+			targetType: 'person',
+			targetId: String(person._id),
+			details: {
+				from: person.nameVisibility,
+				to: 'hidden',
+				nameVisibility: 'hidden',
+				autoHidden: true,
+				reason: autoHideReason,
+				reportCount,
+				verifiedCount,
+			},
+		});
+	}
+	return { reportCount, verifiedCount, autoHidden: autoHide };
 }
 
 /**
@@ -134,11 +199,14 @@ export async function recomputePersonCounts(
  */
 export async function recomputePersonCountsForAccusedName(
 	accusedName: string | undefined | null,
+	actorId?: string,
 ): Promise<void> {
 	if (!accusedName?.trim()) return;
 	const people = await Person.find().select('_id name designation').limit(1000).lean();
 	const matches = people.filter((person) =>
 		personNamesMatch(person.name, accusedName),
 	);
-	await Promise.all(matches.map((person) => recomputePersonCounts(person._id)));
+	await Promise.all(
+		matches.map((person) => recomputePersonCounts(person._id, actorId)),
+	);
 }

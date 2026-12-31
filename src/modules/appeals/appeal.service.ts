@@ -17,6 +17,7 @@ import {
 } from '@/shared/domain/enums';
 import { escapeRegExp, paginationMeta } from '@/shared/lib/pagination';
 import { applyReportAction } from '@/modules/reports/reportAction.service';
+import { can } from '@/modules/auth/auth.middleware';
 import {
 	mailConfigured,
 	notifyAdminNewAppealOrFlag,
@@ -131,7 +132,7 @@ interface AppealLike {
 	};
 }
 
-function transformAppeal(appeal: AppealLike) {
+function transformAppeal(appeal: AppealLike, actorRole?: 'Admin' | 'Moderator') {
 	const report =
 		appeal.reportDoc ??
 		(appeal.reportId &&
@@ -165,7 +166,16 @@ function transformAppeal(appeal: AppealLike) {
 		suggestedReportAction: suggestedReportAction(
 			normaliseAppealReason(appeal.reason) ?? 'other',
 		),
-		reportActionOptions: [...REPORT_ACTIONS],
+		/**
+		 * Options THIS actor may choose: `remove` needs the Admin-only
+		 * report:remove capability, so Moderators are not offered it
+		 * (and the server rejects it with REPORT_REMOVE_FORBIDDEN).
+		 */
+		reportActionOptions:
+			actorRole && !can(actorRole, 'report:remove')
+				? REPORT_ACTIONS.filter((action) => action !== 'remove')
+				: [...REPORT_ACTIONS],
+		canRemoveReport: actorRole ? can(actorRole, 'report:remove') : undefined,
 		receivedAt:
 			appeal.createdAt instanceof Date
 				? appeal.createdAt.toISOString()
@@ -389,7 +399,7 @@ export async function listAppeals(
 	const total = (result?.total?.[0]?.count as number | undefined) ?? 0;
 
 	return {
-		data: appeals.map(transformAppeal),
+		data: appeals.map((appeal) => transformAppeal(appeal, user.role)),
 		meta: paginationMeta(page, limit, total),
 	};
 }
@@ -410,7 +420,7 @@ export async function getAppealById(
 		user,
 	);
 	return {
-		data: transformAppeal(appeal as unknown as AppealLike),
+		data: transformAppeal(appeal as unknown as AppealLike, user.role),
 	};
 }
 
@@ -507,6 +517,27 @@ export async function updateAppealStatus(
 	}
 	appeal.reason = normaliseAppealReason(appeal.reason) ?? 'other';
 
+	// Removal bypass guard: appeal:handle is held by Moderators, but
+	// removing a published report requires report:remove (Admin).
+	if (
+		status === 'upheld' &&
+		parsed.data.reportAction === 'remove' &&
+		!can(user.role, 'report:remove')
+	) {
+		throw new ApiError(
+			Constants.HTTP_STATUS.FORBIDDEN,
+			'প্রকাশিত নথি সরানো (remove) শুধু অ্যাডমিন করতে পারবেন। মডারেটর হিসেবে redact_review বেছে নিন অথবা অ্যাডমিনকে জানান।',
+			[
+				{
+					field: 'reportAction',
+					message: 'remove-এর জন্য report:remove অনুমতি প্রয়োজন',
+				},
+			],
+			true,
+			'REPORT_REMOVE_FORBIDDEN',
+		);
+	}
+
 	const reportAction: ReportAction =
 		status === 'upheld' ? (parsed.data.reportAction as ReportAction) : 'none';
 
@@ -518,6 +549,7 @@ export async function updateAppealStatus(
 					reportId: appeal.reportId,
 					action: reportAction,
 					actorId: user.id,
+					actorRole: user.role,
 					source: 'appeal',
 				})
 			: null;
@@ -586,7 +618,10 @@ export async function updateAppealStatus(
 
 	return {
 		data: {
-			...transformAppeal(appeal.toObject() as unknown as AppealLike),
+			...transformAppeal(
+				appeal.toObject() as unknown as AppealLike,
+				user.role,
+			),
 			reportEffect,
 			notification: notification.status,
 		},

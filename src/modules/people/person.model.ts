@@ -20,6 +20,17 @@ export interface IPerson extends Document {
 	 *   Admin explicitly re-chooses a state.
 	 */
 	nameVisibility: 'hidden' | 'published' | 'official_record' | 'redacted';
+	/**
+	 * Server-recorded publish attestation: who approved making the name
+	 * public, when, and on what counts. Set only by the visibility
+	 * endpoint after its threshold check — never at create time.
+	 */
+	visibilityApprovedBy?: Types.ObjectId;
+	visibilityApprovedAt?: Date;
+	visibilityAttestationNote?: string;
+	/** Set when the name was auto-hidden for dropping below threshold. */
+	visibilityAutoHiddenAt?: Date;
+	visibilityAutoHideReason?: string;
 	reportCount: number;
 	verifiedCount: number;
 	createdAt: Date;
@@ -39,6 +50,11 @@ const personSchema = new Schema<IPerson>(
 			enum: ['hidden', 'published', 'official_record', 'redacted'],
 			default: 'hidden'
 		},
+		visibilityApprovedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+		visibilityApprovedAt: { type: Date },
+		visibilityAttestationNote: { type: String, trim: true, maxlength: 1000 },
+		visibilityAutoHiddenAt: { type: Date },
+		visibilityAutoHideReason: { type: String, trim: true, maxlength: 500 },
 		reportCount: { type: Number, default: 0, min: 0 },
 		verifiedCount: { type: Number, default: 0, min: 0 },
 	},

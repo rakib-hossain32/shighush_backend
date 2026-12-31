@@ -2,6 +2,8 @@ import { Router } from 'express';
 import {
 	listPeople,
 	listPersonCandidates,
+	linkPersonCandidate,
+	dismissPersonCandidate,
 	getPersonBySlug,
 	createPerson,
 	updatePersonVisibility,
@@ -22,6 +24,20 @@ router.get(
 	authenticate,
 	authorize('person:write'),
 	listPersonCandidates,
+	linkPersonCandidate,
+	dismissPersonCandidate,
+);
+router.post(
+	'/candidates/link',
+	authenticate,
+	authorize('person:write'),
+	linkPersonCandidate,
+);
+router.post(
+	'/candidates/dismiss',
+	authenticate,
+	authorize('person:write'),
+	dismissPersonCandidate,
 );
 router.get('/:slug', optionalAuth, getPersonBySlug);
 

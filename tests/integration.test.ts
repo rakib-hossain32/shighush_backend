@@ -889,9 +889,28 @@ describe('appeal and flag scope, effect, final-state guard', () => {
 			.send({ status: 'in_review' })
 			.expect(200);
 
-		const upheld = await request(app)
+		// Moderator removal bypass is closed: report:remove is Admin-only,
+		// even with an explicit reportAction on an upheld appeal.
+		const modRemove = await request(app)
 			.patch(`/api/v1/appeals/${appealId}/status`)
 			.set('Authorization', `Bearer ${modAToken}`)
+			.send({
+				status: 'upheld',
+				resolution: 'ব্যক্তিগত তথ্য থাকায় নথি সরানো হলো',
+				reportAction: 'remove',
+			});
+		expect(modRemove.status).toBe(403);
+		expect(modRemove.body.error.code).toBe('REPORT_REMOVE_FORBIDDEN');
+		expect((await Report.findById(report._id).lean())?.status).toBe(
+			'published',
+		);
+		expect((await Appeal.findById(appealId).lean())?.status).toBe(
+			'in_review',
+		);
+
+		const upheld = await request(app)
+			.patch(`/api/v1/appeals/${appealId}/status`)
+			.set('Authorization', `Bearer ${adminToken}`)
 			.send({
 				status: 'upheld',
 				resolution: 'ব্যক্তিগত তথ্য থাকায় নথি সরানো হলো',
@@ -928,10 +947,48 @@ describe('appeal and flag scope, effect, final-state guard', () => {
 			.set('Authorization', `Bearer ${modBToken}`)
 			.expect(404);
 
-		const actioned = await request(app)
+		// No silent default: actioned without reportAction is rejected
+		// and the report stays published (parity with appeals).
+		const silent = await request(app)
 			.patch(`/api/v1/flags/${flagId}/status`)
 			.set('Authorization', `Bearer ${modAToken}`)
 			.send({ status: 'actioned', reviewNotes: 'পুনঃরিডাকশন প্রয়োজন' });
+		expect(silent.status).toBe(400);
+		expect(silent.body.error.code).toBe('REPORT_ACTION_REQUIRED');
+		expect((await Report.findById(report._id).lean())?.status).toBe(
+			'published',
+		);
+
+		// Moderator may redact_review (privacy takedown into the queue)
+		// but not remove.
+		const modRemove = await request(app)
+			.patch(`/api/v1/flags/${flagId}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({ status: 'actioned', reportAction: 'remove' });
+		expect(modRemove.status).toBe(403);
+		expect(modRemove.body.error.code).toBe('REPORT_REMOVE_FORBIDDEN');
+
+		const detail = await request(app)
+			.get(`/api/v1/flags/${flagId}`)
+			.set('Authorization', `Bearer ${modAToken}`);
+		expect(dataOf(detail.body).canRemoveReport).toBe(false);
+		expect(dataOf(detail.body).reportActionOptions).toEqual([
+			'redact_review',
+			'none',
+		]);
+		expect(dataOf(detail.body).suggestedReportAction).toBe(
+			'redact_review',
+		);
+		expect(dataOf(detail.body).reportStatus).toBe('published');
+
+		const actioned = await request(app)
+			.patch(`/api/v1/flags/${flagId}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({
+				status: 'actioned',
+				reviewNotes: 'পুনঃরিডাকশন প্রয়োজন',
+				reportAction: 'redact_review',
+			});
 		expect(actioned.status).toBe(200);
 		const storedReport = await Report.findById(report._id).lean();
 		expect(storedReport?.status).toBe('under_review');
@@ -1236,12 +1293,48 @@ describe('phase 4 contract regressions', () => {
 		const slug = created.body.data.slug as string;
 		expect(slug).toBeTruthy();
 
-		const approved = await request(app)
+		// Publish safety is server-enforced: no attestation → 400,
+		// attestation without a supporting published report → 409.
+		const unattested = await request(app)
 			.patch(`/api/v1/people/${slug}/visibility`)
 			.set('Authorization', `Bearer ${adminToken}`)
 			.send({ nameVisibility: 'approved', visibility: 'approved' });
+		expect(unattested.status).toBe(400);
+		expect(unattested.body.error.code).toBe(
+			'PERSON_PUBLISH_ATTESTATION_REQUIRED',
+		);
+		const belowThreshold = await request(app)
+			.patch(`/api/v1/people/${slug}/visibility`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ nameVisibility: 'approved', publishAttested: true });
+		expect(belowThreshold.status).toBe(409);
+		expect(belowThreshold.body.error.code).toBe(
+			'PERSON_PUBLISH_THRESHOLD_NOT_MET',
+		);
+		await request(app).get(`/api/v1/people/${slug}`).expect(404);
+
+		await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			accusedName: 'পরীক্ষামূলক কর্মকর্তা',
+			accusedDesignation: 'সহকারী কর্মকর্তা',
+			verificationLevel: 'corroborated',
+		});
+		const approved = await request(app)
+			.patch(`/api/v1/people/${slug}/visibility`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({
+				nameVisibility: 'approved',
+				visibility: 'approved',
+				publishAttested: true,
+				attestationNote: 'যাচাই ও আপিলের সুযোগ পরীক্ষা সম্পন্ন',
+			});
 		expect(approved.status).toBe(200);
 		expect(approved.body.data.nameVisibility).toBe('published');
+		expect(approved.body.data.isPublicName).toBe(true);
+		expect(
+			(approved.body.data.publishSafety as JsonRecord).approvedAt,
+		).toBeTruthy();
 
 		const official = await request(app)
 			.patch(`/api/v1/people/${slug}/visibility`)
@@ -1249,6 +1342,7 @@ describe('phase 4 contract regressions', () => {
 			.send({
 				nameVisibility: 'official_record',
 				visibility: 'official_record',
+				publishAttested: true,
 			});
 		expect(official.status).toBe(200);
 		// official_record means "name published on official-record basis" —
@@ -1972,7 +2066,51 @@ describe('P0 security: accused identity, evidence derivative, people visibility'
 			.set('Authorization', `Bearer ${adminToken}`)
 			.expect(200);
 
-		// Admin choosing official_record via the API publishes the name.
+		// Published-at-create is rejected server-side, whatever the UI does.
+		const publishAtCreate = await request(app)
+			.post('/api/v1/people')
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({
+				fullName: 'পি০ সরাসরি প্রকাশ',
+				nameVisibility: 'official_record',
+			});
+		expect(publishAtCreate.status).toBe(400);
+		expect(publishAtCreate.body.error.code).toBe(
+			'PERSON_PUBLISH_AT_CREATE_FORBIDDEN',
+		);
+
+		// official_record filter returns exactly the official rows —
+		// never legacy redacted, and vice versa.
+		const officialFilter = await request(app)
+			.get('/api/v1/people?visibility=official_record&limit=100')
+			.set('Authorization', `Bearer ${adminToken}`);
+		const officialSlugs = (officialFilter.body.data as JsonRecord[]).map(
+			(row) => row.slug,
+		);
+		expect(officialSlugs).toContain('p0-official');
+		expect(officialSlugs).not.toContain('p0-legacy-redacted');
+		const redactedFilter = await request(app)
+			.get('/api/v1/people?visibility=redacted&limit=100')
+			.set('Authorization', `Bearer ${adminToken}`);
+		const redactedRows = redactedFilter.body.data as JsonRecord[];
+		expect(redactedRows.map((row) => row.slug)).toContain(
+			'p0-legacy-redacted',
+		);
+		expect(redactedRows.map((row) => row.slug)).not.toContain(
+			'p0-official',
+		);
+		expect(
+			redactedRows.find((row) => row.slug === 'p0-legacy-redacted')
+				?.isPublicName,
+		).toBe(false);
+		// A Moderator asking for hidden gets an honest empty list.
+		const modHidden = await request(app)
+			.get('/api/v1/people?visibility=hidden&limit=100')
+			.set('Authorization', `Bearer ${modAToken}`);
+		expect(modHidden.body.data).toEqual([]);
+
+		// Admin choosing official_record via the API publishes the name
+		// only with attestation + a published verified supporting report.
 		const created = await request(app)
 			.post('/api/v1/people')
 			.set('Authorization', `Bearer ${adminToken}`)
@@ -1980,10 +2118,16 @@ describe('P0 security: accused identity, evidence derivative, people visibility'
 		expect(created.status).toBe(201);
 		const slug = created.body.data.slug as string;
 		await request(app).get(`/api/v1/people/${slug}`).expect(404);
+		await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			accusedName: 'পি০ এপিআই সরকারি',
+			verificationLevel: 'official_record',
+		});
 		const patched = await request(app)
 			.patch(`/api/v1/people/${slug}/visibility`)
 			.set('Authorization', `Bearer ${adminToken}`)
-			.send({ nameVisibility: 'official_record' });
+			.send({ nameVisibility: 'official_record', publishAttested: true });
 		expect(patched.status).toBe(200);
 		expect(patched.body.data.nameVisibility).toBe('official_record');
 		await request(app).get(`/api/v1/people/${slug}`).expect(200);
@@ -2027,7 +2171,7 @@ describe('reporter inbox, needs_info reply, appeal rules, audit slugs, overview 
 	it('needs_info delivers reporterMessage (not internal note) and reporter reply re-queues', async () => {
 		const report = await makeReport({
 			assignedTo: new Types.ObjectId(modAId),
-			enableAnonymousInbox: false,
+			enableAnonymousInbox: true,
 		});
 		// Internal note alone is not a reporter-facing question.
 		const missing = await request(app)
@@ -2140,6 +2284,69 @@ describe('reporter inbox, needs_info reply, appeal rules, audit slugs, overview 
 		expect(reply.body.error.code).toBe('REPORT_CLOSED');
 	});
 
+	it('inbox opt-out blocks general contact but not decision messages', async () => {
+		const report = await makeReport({
+			assignedTo: new Types.ObjectId(modAId),
+			enableAnonymousInbox: false,
+		});
+		// Standalone staff message is general contact: blocked.
+		const standalone = await request(app)
+			.post(`/api/v1/reports/${report._id}/messages`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({ body: 'সাধারণ বার্তা' });
+		expect(standalone.status).toBe(403);
+		expect(standalone.body.error.code).toBe('INBOX_DISABLED');
+		// Reporter cannot open a general thread either; canReply honest.
+		const track = await request(app)
+			.get(`/api/v1/reports/track/${encodeURIComponent(report.caseId)}`)
+			.set('X-Report-Token', 'known-test-token');
+		expect(dataOf(track.body).canReply).toBe(false);
+		const reply = await request(app)
+			.post(
+				`/api/v1/reports/track/${encodeURIComponent(report.caseId)}/messages`,
+			)
+			.set('X-Report-Token', 'known-test-token')
+			.send({ body: 'নিজে থেকে তথ্য যোগ করছি' });
+		expect(reply.status).toBe(403);
+		expect(reply.body.error.code).toBe('INBOX_DISABLED');
+		// needs_info is the decision exception: question recorded,
+		// reporter may answer it, then general contact closes again.
+		const needsInfo = await request(app)
+			.patch(`/api/v1/reports/${report._id}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({
+				decision: 'request_info',
+				reporterMessage: 'ঘটনার তারিখটি জানান।',
+			});
+		expect(needsInfo.status).toBe(200);
+		const trackNeedsInfo = await request(app)
+			.get(`/api/v1/reports/track/${encodeURIComponent(report.caseId)}`)
+			.set('X-Report-Token', 'known-test-token');
+		expect(dataOf(trackNeedsInfo.body).canReply).toBe(true);
+		const answer = await request(app)
+			.post(
+				`/api/v1/reports/track/${encodeURIComponent(report.caseId)}/messages`,
+			)
+			.set('X-Report-Token', 'known-test-token')
+			.send({ body: 'তারিখ ১ ডিসেম্বর।' });
+		expect(answer.status).toBe(201);
+		// Reject reason still reaches the tracking page despite opt-out.
+		const rejected = await request(app)
+			.patch(`/api/v1/reports/${report._id}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({
+				decision: 'reject',
+				reporterMessage: 'যথেষ্ট তথ্য পাওয়া যায়নি।',
+			});
+		expect(rejected.status).toBe(200);
+		const trackRejected = await request(app)
+			.get(`/api/v1/reports/track/${encodeURIComponent(report.caseId)}`)
+			.set('X-Report-Token', 'known-test-token');
+		expect(dataOf(trackRejected.body).reporterMessage).toContain(
+			'যথেষ্ট তথ্য',
+		);
+	});
+
 	it('appeal accepts published/resolved/archived and Case ID spellings, not unpublished', async () => {
 		for (const status of ['resolved', 'archived'] as const) {
 			const report = await makeReport({
@@ -2198,11 +2405,12 @@ describe('reporter inbox, needs_info reply, appeal rules, audit slugs, overview 
 			.set('Authorization', `Bearer ${modAToken}`);
 		expect(dataOf(detail.body).reportStatus).toBe('published');
 		expect(dataOf(detail.body).suggestedReportAction).toBe('redact_review');
+		// Moderator options exclude Admin-only remove.
 		expect(dataOf(detail.body).reportActionOptions).toEqual([
-			'remove',
 			'redact_review',
 			'none',
 		]);
+		expect(dataOf(detail.body).canRemoveReport).toBe(false);
 
 		const silent = await request(app)
 			.patch(`/api/v1/appeals/${appealId}/status`)
@@ -2367,6 +2575,190 @@ describe('reporter inbox, needs_info reply, appeal rules, audit slugs, overview 
 			.set('Authorization', `Bearer ${modAToken}`);
 		expect(dataOf(modRes.body).scope).toBe('moderator');
 		expect(dataOf(modRes.body).scopeLabel).toBeTruthy();
+	});
+});
+
+
+describe('admin safety: lockout race, people auto-hide, candidate link, money scope', () => {
+	it('money figures carry scope labels (all-statuses is not verified)', async () => {
+		const adminStats = await request(app)
+			.get('/api/v1/statistics?scope=all')
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect(adminStats.status).toBe(200);
+		const all = dataOf(adminStats.body);
+		expect(all.scope).toBe('all');
+		expect(all.scopeLabel as string).toContain('সব অবস্থার');
+		const allMoneyScope = all.moneyScope as JsonRecord;
+		expect(allMoneyScope.statusScope).toBe('all_statuses');
+		expect(allMoneyScope.includesUnpublished).toBe(true);
+		expect(allMoneyScope.includesRejectedOrRemoved).toBe(true);
+		expect(allMoneyScope.verifiedOnly).toBe(false);
+		expect((all.totals as JsonRecord).moneyScopeLabel).toBe(
+			allMoneyScope.label,
+		);
+		expect(
+			((all.money as JsonRecord).labels as JsonRecord).total as string,
+		).toContain('যাচাইকৃত নয়');
+		for (const row of all.byMoneyType as JsonRecord[]) {
+			expect(row.label).toBeTruthy();
+		}
+
+		const publicStats = await request(app).get('/api/v1/statistics');
+		const pub = dataOf(publicStats.body);
+		expect(pub.scope).toBe('published');
+		const pubMoneyScope = pub.moneyScope as JsonRecord;
+		expect(pubMoneyScope.includesUnpublished).toBe(false);
+		expect(pubMoneyScope.includesRejectedOrRemoved).toBe(false);
+	});
+
+	it('institution candidate create links the reports that named it', async () => {
+		const name = 'ক্যান্ডিডেট লিংক অফিস';
+		const r1 = await makeReport({
+			institutionName: name,
+			area: 'shibchar-sadar',
+		});
+		const r2 = await makeReport({
+			institutionName: `  ${name} `,
+			area: 'shibchar-sadar',
+			status: 'published',
+			publishedAt: new Date(),
+		});
+		const other = await Institution.create({
+			slug: 'candidate-link-other',
+			nameBn: 'অন্য প্রতিষ্ঠান লিংক',
+			category: 'other',
+			type: 'government',
+			area: 'shibchar-sadar',
+		});
+		const alreadyLinked = await makeReport({
+			institutionName: name,
+			institutionId: other._id,
+		});
+
+		// Admin edits the name while creating; candidateName + caseIds
+		// still join the candidate's unlinked reports.
+		const created = await request(app)
+			.post('/api/v1/institutions')
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({
+				nameBn: 'ক্যান্ডিডেট লিংক অফিস (সংশোধিত)',
+				candidateName: name,
+				candidateArea: 'shibchar-sadar',
+				candidateCaseIds: [r1.caseId, r2.caseId],
+			});
+		expect(created.status).toBe(201);
+		expect(created.body.data.linkedReportCount).toBe(2);
+		expect(created.body.data.linkedCaseIds).toEqual(
+			expect.arrayContaining([r1.caseId, r2.caseId]),
+		);
+		const institutionId = created.body.data._id as string;
+		for (const report of [r1, r2]) {
+			const stored = await Report.findById(report._id).lean();
+			expect(String(stored?.institutionId)).toBe(institutionId);
+		}
+		// Already-linked reports are never stolen.
+		const untouched = await Report.findById(alreadyLinked._id).lean();
+		expect(String(untouched?.institutionId)).toBe(String(other._id));
+	});
+
+	it('public person auto-hides when supporting published reports go away', async () => {
+		const report = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			accusedName: 'অটোহাইড ব্যক্তি',
+			accusedDesignation: 'কর্মকর্তা',
+			verificationLevel: 'corroborated',
+		});
+		const created = await request(app)
+			.post('/api/v1/people')
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ fullName: 'অটোহাইড ব্যক্তি', designation: 'কর্মকর্তা' });
+		expect(created.status).toBe(201);
+		const slug = created.body.data.slug as string;
+		const published = await request(app)
+			.patch(`/api/v1/people/${slug}/visibility`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ nameVisibility: 'approved', publishAttested: true });
+		expect(published.status).toBe(200);
+		await request(app).get(`/api/v1/people/${slug}`).expect(200);
+
+		await Report.updateOne(
+			{ _id: report._id },
+			{ $set: { status: 'under_review' } },
+		);
+		const { recomputePersonCounts } =
+			await import('@/modules/people/personLink.service');
+		const admin = await User.findOne({ email: 'admin@test.local' }).lean();
+		const result = await recomputePersonCounts(
+			created.body.data._id as string,
+			String(admin?._id),
+		);
+		expect(result.autoHidden).toBe(true);
+		const stored = await Person.findOne({ slug }).lean();
+		expect(stored?.nameVisibility).toBe('hidden');
+		expect(stored?.visibilityAutoHideReason).toBeTruthy();
+		await request(app).get(`/api/v1/people/${slug}`).expect(404);
+	});
+
+	it('concurrent demote-each-other cannot reach zero active Admins', async () => {
+		const mkAdmin = async (email: string) => {
+			const res = await request(app)
+				.post('/api/v1/admin/users')
+				.set('Authorization', `Bearer ${adminToken}`)
+				.send({
+					name: email,
+					email,
+					password: STRONG,
+					role: 'Admin',
+				});
+			expect(res.status).toBe(201);
+			return {
+				id: dataOf(res.body).id as string,
+				token: await login(email),
+			};
+		};
+		const a1 = await mkAdmin('guard-a1@test.local');
+		const a2 = await mkAdmin('guard-a2@test.local');
+		// Isolate: only a1/a2 are active Admins during the race.
+		const others = await User.find({
+			role: 'Admin',
+			isActive: { $ne: false },
+			_id: { $nin: [a1.id, a2.id] },
+		})
+			.select('_id')
+			.lean();
+		const otherIds = others.map((row) => row._id);
+		await User.updateMany(
+			{ _id: { $in: otherIds } },
+			{ $set: { isActive: false } },
+		);
+		try {
+			const [r1, r2] = await Promise.all([
+				request(app)
+					.patch(`/api/v1/admin/users/${a2.id}/role`)
+					.set('Authorization', `Bearer ${a1.token}`)
+					.send({ role: 'Moderator' }),
+				request(app)
+					.patch(`/api/v1/admin/users/${a1.id}/role`)
+					.set('Authorization', `Bearer ${a2.token}`)
+					.send({ role: 'Moderator' }),
+			]);
+			expect([r1.status, r2.status].sort()).toEqual([200, 409]);
+			const loser = r1.status === 409 ? r1 : r2;
+			expect(loser.body.error.code).toBe('LAST_ADMIN');
+			expect(
+				await User.countDocuments({
+					role: 'Admin',
+					isActive: { $ne: false },
+				}),
+			).toBe(1);
+		} finally {
+			await User.updateMany(
+				{ _id: { $in: otherIds } },
+				{ $set: { isActive: true } },
+			);
+			await User.deleteMany({ _id: { $in: [a1.id, a2.id] } });
+		}
 	});
 });
 

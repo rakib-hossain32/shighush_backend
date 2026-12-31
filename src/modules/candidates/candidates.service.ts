@@ -1,6 +1,7 @@
 import Report from '@/modules/reports/report.model';
 import { normaliseName } from '@/modules/institutions/institutionLink.service';
 import { escapeRegExp } from '@/shared/lib/pagination';
+import CandidateDismissal from '@/modules/candidates/candidateDismissal.model';
 
 /**
  * Unmatched-name aggregation for the admin registry workflow and the
@@ -27,10 +28,52 @@ interface GroupRow {
 	latestAt?: Date;
 }
 
+export function candidateKey(name: string, extra?: string): string {
+	return `${normaliseName(name)}|${normaliseName(extra)}`;
+}
+
+async function dismissedKeys(kind: 'institution' | 'person'): Promise<Set<string>> {
+	const rows = await CandidateDismissal.find({ kind })
+		.select('normalisedName normalisedExtra')
+		.limit(10000)
+		.lean();
+	return new Set(rows.map((r) => `${r.normalisedName}|${r.normalisedExtra}`));
+}
+
+/** Persist an Admin dismissal so the candidate leaves the queue for good. */
+export async function dismissCandidate(input: {
+	kind: 'institution' | 'person';
+	name: string;
+	extra?: string;
+	reason?: string;
+	dismissedBy: string;
+}) {
+	const name = input.name.trim();
+	const extra = input.extra?.trim() || undefined;
+	await CandidateDismissal.updateOne(
+		{
+			kind: input.kind,
+			normalisedName: normaliseName(name),
+			normalisedExtra: normaliseName(extra),
+		},
+		{
+			$set: {
+				name,
+				extra,
+				reason: input.reason?.trim().slice(0, 500) || undefined,
+				dismissedBy: input.dismissedBy,
+			},
+		},
+		{ upsert: true },
+	);
+	return { name, extra: extra ?? null, dismissed: true };
+}
+
 function mergeNormalised(
 	rows: GroupRow[],
 	exclude: Set<string>,
 	extraKey: 'area' | 'designation',
+	excludeKeys: Set<string> = new Set(),
 ): CandidateRow[] {
 	const merged = new Map<string, CandidateRow>();
 	for (const row of rows) {
@@ -38,6 +81,7 @@ function mergeNormalised(
 		if (!name || exclude.has(normaliseName(name))) continue;
 		const extra = (row._id.extra ?? '').trim() || undefined;
 		const key = `${normaliseName(name)}|${normaliseName(extra)}`;
+		if (excludeKeys.has(key)) continue;
 		const existing = merged.get(key);
 		const latestAt = row.latestAt
 			? new Date(row.latestAt).toISOString()
@@ -109,7 +153,7 @@ export async function institutionCandidates(input: {
 		{ $project: { reportCount: 1, latestAt: 1, caseIds: 1 } },
 	])) as GroupRow[];
 	const exclude = new Set(input.excludeNames.map(normaliseName));
-	return paginate(mergeNormalised(rows, exclude, 'area'), input.page, input.limit);
+	return paginate(mergeNormalised(rows, exclude, 'area', await dismissedKeys('institution')), input.page, input.limit);
 }
 
 /** Public-safe: published reports only, grouped by mentioned institution. */
@@ -179,7 +223,7 @@ export async function personCandidates(input: {
 	])) as GroupRow[];
 	const exclude = new Set(input.excludeNames.map(normaliseName));
 	return paginate(
-		mergeNormalised(rows, exclude, 'designation'),
+		mergeNormalised(rows, exclude, 'designation', await dismissedKeys('person')),
 		input.page,
 		input.limit,
 	);

@@ -2,6 +2,8 @@ import { Router } from 'express';
 import {
 	listInstitutions,
 	listInstitutionCandidates,
+	linkInstitutionCandidate,
+	dismissInstitutionCandidate,
 	listInstitutionMentions,
 	getInstitutionBySlug,
 	createInstitution,
@@ -25,6 +27,20 @@ router.get(
 	authenticate,
 	authorize('institution:write'),
 	listInstitutionCandidates,
+	linkInstitutionCandidate,
+	dismissInstitutionCandidate,
+);
+router.post(
+	'/candidates/link',
+	authenticate,
+	authorize('institution:write'),
+	linkInstitutionCandidate,
+);
+router.post(
+	'/candidates/dismiss',
+	authenticate,
+	authorize('institution:write'),
+	dismissInstitutionCandidate,
 );
 router.get('/:slug', optionalAuth, getInstitutionBySlug);
 

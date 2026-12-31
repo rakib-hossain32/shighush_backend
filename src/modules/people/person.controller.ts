@@ -96,3 +96,27 @@ export const listPersonCandidates = async (
 		next(err);
 	}
 };
+
+export const linkPersonCandidate = async (
+	req: Request,
+	res: Response,
+	next: NextFunction,
+): Promise<void> => {
+	try {
+		sendResult(res, await personService.linkPersonCandidate(actorFrom(req), req.body));
+	} catch (err) {
+		next(err);
+	}
+};
+
+export const dismissPersonCandidate = async (
+	req: Request,
+	res: Response,
+	next: NextFunction,
+): Promise<void> => {
+	try {
+		sendResult(res, await personService.dismissPersonCandidate(actorFrom(req), req.body));
+	} catch (err) {
+		next(err);
+	}
+};

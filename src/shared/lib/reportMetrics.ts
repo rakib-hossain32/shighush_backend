@@ -100,6 +100,18 @@ export interface MoneySummary extends MoneyBucket {
 	requested: MoneyBucket;
 	paid: MoneyBucket;
 	unknown: MoneyBucket;
+	/**
+	 * Honest Bengali labels for every money figure: these are amounts
+	 * MENTIONED in reports, never verified bribe totals. Clients must
+	 * label cards with these (plus the scope label) instead of
+	 * inventing "দাবিকৃত/প্রদত্ত ঘুষ" totals.
+	 */
+	labels: {
+		total: string;
+		requested: string;
+		paid: string;
+		unknown: string;
+	};
 	/** Sum of officialFee over reports that state one. */
 	officialFeeTotal: number;
 	officialFeeReports: number;
@@ -147,6 +159,55 @@ function moneyBucket(amounts: number[]): MoneyBucket {
 	};
 }
 
+export const MONEY_LABELS = {
+	total: 'নথিতে উল্লিখিত মোট অর্থ (যাচাইকৃত নয়)',
+	requested: 'দাবিকৃত বলে উল্লিখিত অর্থ',
+	paid: 'প্রদত্ত বলে উল্লিখিত অর্থ',
+	unknown: 'ধরন অনুল্লিখিত অর্থ',
+} as const;
+
+export interface MoneyScope {
+	scope: 'all' | 'published';
+	/** Bengali scope label to render beside every money figure. */
+	label: string;
+	statusScope: 'all_statuses' | 'published_or_resolved';
+	includesUnpublished: boolean;
+	includesRejectedOrRemoved: boolean;
+	/** Money figures are report mentions, never verified-only sums. */
+	verifiedOnly: false;
+	definition: string;
+}
+
+/**
+ * Scope metadata for money aggregates. `scope=all` (Admin statistics)
+ * sums mentions across ALL statuses — unpublished, rejected and
+ * removed included — so presenting it as a verified bribe total is
+ * false; `published` sums published+resolved mentions only.
+ */
+export function moneyScope(scope: 'all' | 'published'): MoneyScope {
+	return scope === 'all'
+		? {
+				scope,
+				label: 'সব অবস্থার নথিতে উল্লিখিত অর্থ (অপ্রকাশিত, প্রত্যাখ্যাত ও সরানোসহ) — যাচাইকৃত নয়',
+				statusScope: 'all_statuses',
+				includesUnpublished: true,
+				includesRejectedOrRemoved: true,
+				verifiedOnly: false,
+				definition:
+					'সব নথিতে উল্লিখিত অর্থের যোগফল; দাবিকৃত ও প্রদত্ত আলাদাভাবে money.requested / money.paid-এ আছে।',
+			}
+		: {
+				scope,
+				label: 'প্রকাশিত/নিষ্পত্তি নথিতে উল্লিখিত অর্থ — যাচাইকৃত নয়',
+				statusScope: 'published_or_resolved',
+				includesUnpublished: false,
+				includesRejectedOrRemoved: false,
+				verifiedOnly: false,
+				definition:
+					'প্রকাশিত ও নিষ্পত্তি নথিতে উল্লিখিত অর্থের যোগফল; দাবিকৃত ও প্রদত্ত আলাদাভাবে money.requested / money.paid-এ আছে।',
+			};
+}
+
 export function summariseMoney(rows: MetricReportRow[]): MoneySummary {
 	const all: number[] = [];
 	const byType: Record<'requested' | 'paid' | 'unknown', number[]> = {
@@ -184,6 +245,7 @@ export function summariseMoney(rows: MetricReportRow[]): MoneySummary {
 		requested: moneyBucket(byType.requested),
 		paid: moneyBucket(byType.paid),
 		unknown: moneyBucket(byType.unknown),
+		labels: { ...MONEY_LABELS },
 		officialFeeTotal,
 		officialFeeReports,
 		excessOverOfficialFee: moneyBucket(excess),

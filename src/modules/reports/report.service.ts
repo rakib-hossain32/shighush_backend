@@ -969,6 +969,27 @@ export async function updateReportStatus(
 		);
 	}
 
+	// Inbox opt-out semantics: `enableAnonymousInbox=false` blocks
+	// general staff↔reporter contact (standalone messages, reporter
+	// replies, and a reporterMessage attached to a non-decision
+	// transition). The one exception is the decision message itself:
+	// needs_info/rejected/removed must still record what is needed /
+	// why, visible to the token holder on the tracking page, and a
+	// needs_info question may still be answered there.
+	if (
+		reporterMessage &&
+		!report.enableAnonymousInbox &&
+		!['rejected', 'removed', 'needs_info'].includes(newStatus)
+	) {
+		throw new ApiError(
+			403,
+			'অভিযোগকারী গোপন ইনবক্স বন্ধ রেখেছেন, তাই এই সিদ্ধান্তের সঙ্গে সাধারণ বার্তা পাঠানো যাবে না।',
+			true,
+			true,
+			'INBOX_DISABLED',
+		);
+	}
+
 	if (
 		['rejected', 'removed', 'needs_info'].includes(newStatus) &&
 		!reporterMessage
@@ -976,8 +997,8 @@ export async function updateReportStatus(
 		throw new ApiError(
 			400,
 			newStatus === 'needs_info'
-				? 'অভিযোগকারীর কাছে কোন তথ্য চাইছেন তা reporterMessage-এ লিখুন — এটি তার গোপন ইনবক্সে যাবে।'
-				: 'সিদ্ধান্তের কারণ reporterMessage-এ লিখুন — এটি অভিযোগকারীর গোপন ইনবক্সে যাবে।',
+				? 'অভিযোগকারীর কাছে কোন তথ্য চাইছেন তা reporterMessage-এ লিখুন — এটি তার ট্র্যাকিং পেজে দেখা যাবে।'
+				: 'সিদ্ধান্তের কারণ reporterMessage-এ লিখুন — এটি অভিযোগকারীর ট্র্যাকিং পেজে দেখা যাবে।',
 			[{ field: 'reporterMessage', message: 'অভিযোগকারীর জন্য বার্তা আবশ্যক' }],
 			true,
 			'REPORTER_MESSAGE_REQUIRED',
@@ -1534,6 +1555,18 @@ export async function sendModeratorMessage(
 	const report = await Report.findById(id);
 	if (!report) throw notFound();
 	assertReviewAccess(report, user);
+	// Opt-out enforcement: no general staff contact when the reporter
+	// disabled the anonymous inbox. Decision messages (needs_info /
+	// rejected / removed) travel with the status change instead.
+	if (!report.enableAnonymousInbox) {
+		throw new ApiError(
+			403,
+			'অভিযোগকারী গোপন ইনবক্স বন্ধ রেখেছেন, তাই সাধারণ বার্তা পাঠানো যাবে না। তথ্য চাওয়া বা সিদ্ধান্তের বার্তা সিদ্ধান্তের সঙ্গে পাঠান।',
+			true,
+			true,
+			'INBOX_DISABLED',
+		);
+	}
 	report.reporterMessages = report.reporterMessages || [];
 	if (report.reporterMessages.length >= REPORTER_MESSAGE_MAX) {
 		throw new ApiError(

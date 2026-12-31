@@ -10,7 +10,7 @@ export const login = async (
 	next: NextFunction,
 ): Promise<void> => {
 	try {
-		sendResult(res, await authService.login(req.body));
+		sendResult(res, await authService.login(req.body, actorFrom(req)));
 	} catch (err) {
 		next(err);
 	}

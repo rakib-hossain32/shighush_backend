@@ -44,6 +44,13 @@ const DISPLAY_BY_STORED: Record<string, string> = {
 	'evidence:delete': 'evidence.delete',
 	'appeal:status_change': 'appeal.decision',
 	'flag:status_change': 'flag.decision',
+	'auth:login': 'auth.login',
+	'auth:login_failed': 'auth.login_failed',
+	'auth:logout': 'auth.logout',
+	'institution:candidate_link': 'institution.candidate_link',
+	'institution:candidate_dismiss': 'institution.candidate_dismiss',
+	'person:candidate_link': 'person.candidate_link',
+	'person:candidate_dismiss': 'person.candidate_dismiss',
 };
 
 /** Legacy / alternate UI slugs → stored slug(s). */

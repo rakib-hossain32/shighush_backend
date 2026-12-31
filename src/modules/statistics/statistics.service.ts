@@ -13,6 +13,7 @@ import {
 	computeReportMetrics,
 	countBy,
 	mentionedInstitutionCount,
+	moneyScope,
 	summariseMoney,
 	toDate,
 	trendGranularityForPeriod,
@@ -420,6 +421,8 @@ export async function getStatistics(
 					(row) => row.status === 'resolved',
 				).length,
 				reportedAmountBdt: previousMoney.total,
+				moneyScopeLabel: moneyScope(includeAll ? 'all' : 'published')
+					.label,
 				moneyReports: previousMoney.count,
 			}
 		: null;
@@ -443,6 +446,9 @@ export async function getStatistics(
 			institutionResponses: metrics.responses.count,
 			responseRate: metrics.responseRate,
 			reportedAmountBdt: money.total,
+			/** Label for reportedAmountBdt — mentioned money, with scope. */
+			moneyLabel: money.labels.total,
+			moneyScopeLabel: moneyScope(includeAll ? 'all' : 'published').label,
 			moneyReports: money.count,
 			// Average over money-mentioning reports only.
 			averageAmountBdt: money.average,
@@ -456,13 +462,19 @@ export async function getStatistics(
 			excessOverOfficialFeeReports: money.excessOverOfficialFee.count,
 		},
 		money,
+		/** Scope every money figure above belongs to — label cards with it. */
+		moneyScope: moneyScope(includeAll ? 'all' : 'published'),
 		byMoneyType: (
 			[
 				['requested', money.requested],
 				['paid', money.paid],
 				['unknown', money.unknown],
 			] as const
-		).map(([type, bucket]) => ({ type, ...bucket })),
+		).map(([type, bucket]) => ({
+			type,
+			label: money.labels[type],
+			...bucket,
+		})),
 		byStatus: metrics.byStatus,
 		byCategory,
 		byVerification,
@@ -487,6 +499,9 @@ export async function getStatistics(
 		generatedAt: now.toISOString(),
 		period: period || 'all',
 		scope: includeAll ? 'all' : 'published',
+		scopeLabel: includeAll
+			? 'সব অবস্থার নথি (অপ্রকাশিত, প্রত্যাখ্যাত ও সরানোসহ)'
+			: 'প্রকাশিত/নিষ্পত্তি নথি',
 		/** Window the numbers describe; dates are publishedAt unless scope=all. */
 		window: {
 			startAt: startDate ? startDate.toISOString() : null,
@@ -663,6 +678,9 @@ export async function getAreaStatistics(
 			total: rows.length,
 			canonicalTotal: rows.length - unknownTotal,
 			unknownTotal,
+			scope: 'published' as const,
+			scopeLabel: 'প্রকাশিত/নিষ্পত্তি নথি',
+			moneyScope: moneyScope('published'),
 			areas,
 			period: period || 'all',
 			generatedAt: now.toISOString(),
