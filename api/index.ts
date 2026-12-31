@@ -1,7 +1,16 @@
-import '../src/shared/config/env';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import app from '../src/app';
-import { connectDatabase, isDatabaseConnected } from '../src/shared/config/database';
+
+// Import the compiled output (dist/) rather than src/: the source uses the
+// "@/..." path alias, which tsc-alias rewrites during `vercel-build`, while
+// @vercel/node's own TypeScript compilation of api/ + src/ does not resolve
+// the alias at runtime (FUNCTION_INVOCATION_FAILED: Cannot find module
+// '@/shared/config/env').
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+require('../dist/shared/config/env');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const app = require('../dist/app').default;
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { connectDatabase, isDatabaseConnected } = require('../dist/shared/config/database');
 
 /**
  * Vercel serverless handler.
