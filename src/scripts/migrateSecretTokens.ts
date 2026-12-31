@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import dotenv from 'dotenv';
-import { hashSecretToken } from '../utils/secretToken';
+import { hashSecretToken } from '@/shared/lib/secretToken';
 
 dotenv.config();
 

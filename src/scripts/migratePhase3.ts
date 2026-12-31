@@ -1,13 +1,13 @@
 import mongoose from 'mongoose';
 import dotenv from 'dotenv';
 import path from 'path';
-import Appeal from '../models/appeal.model';
-import Flag from '../models/flag.model';
-import Report from '../models/report.model';
-import User from '../models/user.model';
-import Person from '../models/person.model';
-import Counter from '../models/counter.model';
-import { parseCaseId } from '../utils/caseId';
+import Appeal from '@/modules/appeals/appeal.model';
+import Flag from '@/modules/flags/flag.model';
+import Report from '@/modules/reports/report.model';
+import User from '@/modules/users/user.model';
+import Person from '@/modules/people/person.model';
+import Counter from '@/modules/reports/counter.model';
+import { parseCaseId } from '@/shared/lib/caseId';
 
 /**
  * Phase 3 one-time migration (safe to re-run):
@@ -85,7 +85,7 @@ async function main(): Promise<void> {
 	}
 
 	const { recomputePersonCounts } = await import(
-		'../services/personLink.service'
+		'@/modules/people/personLink.service'
 	);
 	const people = await Person.find().select('_id').lean();
 	for (const person of people) {

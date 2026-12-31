@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 import dotenv from 'dotenv';
-import User from '../models/user.model';
+import User from '@/modules/users/user.model';
 import {
 	assertSeedEnvironmentAllowed,
 	requireSeedAdmin,

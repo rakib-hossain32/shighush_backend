@@ -1,20 +1,20 @@
-import '@/config/env'; // Load env first
+import '@/shared/config/env'; // Load env first
 import express, { Application, Request, Response } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import compression from 'compression';
 
-import config from '@/config/environment';
+import config from '@/shared/config/environment';
 // Importing the database module applies global mongoose settings
 // (bufferCommands off) before any model is compiled via the router.
-import '@/config/database';
-import morganMiddleware from '@/middlewares/morgan.middleware';
-import errorHandler from '@/middlewares/errorHandler';
-import { notFoundHandler } from '@/middlewares/notFoundHandler';
-import { globalRateLimit } from '@/middlewares/rateLimit.middleware';
-import { clientIdentity } from '@/middlewares/clientIdentity.middleware';
-import { requestId } from '@/middlewares/requestId.middleware';
-import router from '@/routes/index';
+import '@/shared/config/database';
+import morganMiddleware from '@/shared/http/morgan.middleware';
+import errorHandler from '@/shared/http/errorHandler';
+import { notFoundHandler } from '@/shared/http/notFoundHandler';
+import { globalRateLimit } from '@/shared/http/rateLimit.middleware';
+import { clientIdentity } from '@/shared/http/clientIdentity.middleware';
+import { requestId } from '@/shared/http/requestId.middleware';
+import router from '@/routes';
 
 const app: Application = express();
 

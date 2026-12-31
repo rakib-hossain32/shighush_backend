@@ -9,16 +9,16 @@ import {
 	readSeedAccount,
 	requireSeedAdmin,
 } from './seedGuard';
-import User from '../models/user.model';
-import Institution from '../models/institution.model';
-import Report from '../models/report.model';
-import Counter from '../models/counter.model';
-import Person from '../models/person.model';
-import Appeal from '../models/appeal.model';
-import Flag from '../models/flag.model';
-import Evidence from '../models/evidence.model';
-import InstitutionResponse from '../models/institutionResponse.model';
-import { generateCaseId } from '../utils/caseId';
+import User from '@/modules/users/user.model';
+import Institution from '@/modules/institutions/institution.model';
+import Report from '@/modules/reports/report.model';
+import Counter from '@/modules/reports/counter.model';
+import Person from '@/modules/people/person.model';
+import Appeal from '@/modules/appeals/appeal.model';
+import Flag from '@/modules/flags/flag.model';
+import Evidence from '@/modules/evidence/evidence.model';
+import InstitutionResponse from '@/modules/institutions/institutionResponse.model';
+import { generateCaseId } from '@/shared/lib/caseId';
 
 // Load environment variables
 dotenv.config({ path: path.join(__dirname, '../../.env') });

@@ -1,15 +1,15 @@
-import '@/config/env'; // Load env first
+import '@/shared/config/env'; // Load env first
 import app from './app';
-import config from '@/config/environment';
-import logger from '@/utils/logger';
-import { connectDatabase, disconnectDatabase } from '@/config/database';
+import config from '@/shared/config/environment';
+import logger from '@/shared/lib/logger';
+import { connectDatabase, disconnectDatabase } from '@/shared/config/database';
 
 /**
  * Local/long-lived server bootstrap. On Vercel the api/index.ts handler
  * is used instead and this file only re-exports the app.
  *
  * Exactly one initial connection is made here (the cached promise in
- * config/database); request handlers never reconnect a healthy pool.
+ * shared/config/database); request handlers never reconnect a healthy pool.
  * Shutdown closes the HTTP server first, then disconnects MongoDB.
  */
 if (!process.env.VERCEL) {

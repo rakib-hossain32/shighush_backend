@@ -1,19 +1,19 @@
-import '@/config/env';
+import '@/shared/config/env';
 import mongoose from 'mongoose';
-import config from '@/config/environment';
-import Report from '@/models/report.model';
-import Institution from '@/models/institution.model';
-import Appeal from '@/models/appeal.model';
-import Flag from '@/models/flag.model';
+import config from '@/shared/config/environment';
+import Report from '@/modules/reports/report.model';
+import Institution from '@/modules/institutions/institution.model';
+import Appeal from '@/modules/appeals/appeal.model';
+import Flag from '@/modules/flags/flag.model';
 import {
 	normaliseAppealReason,
 	normaliseAppealStatus,
 	normaliseFlagReason,
-} from '@/domain/enums';
+} from '@/shared/domain/enums';
 import {
 	resolveInstitutionId,
 	recomputeInstitutionCounts,
-} from '@/services/institutionLink.service';
+} from '@/modules/institutions/institutionLink.service';
 
 /**
  * One-time Phase 2 backfill. DRY RUN by default; pass --apply to write.

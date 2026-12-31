@@ -35,6 +35,51 @@ export default tseslint.config(
 		},
 	},
 	{
+		// Module boundaries (see README Architecture):
+		// - shared/ is cross-cutting only and must never import a feature
+		//   module (auth middleware lives in modules/auth for this reason).
+		files: ['src/shared/**/*.ts'],
+		rules: {
+			'no-restricted-imports': [
+				'error',
+				{
+					patterns: [
+						{
+							group: ['@/modules/*'],
+							message:
+								'shared/ must not import feature modules; move the code into the module or the shared type into shared/.',
+						},
+					],
+				},
+			],
+		},
+	},
+	{
+		// Services hold business logic and never see req/res: no Express
+		// imports in *.service.ts (controllers parse, services decide).
+		files: ['src/modules/**/*.service.ts'],
+		rules: {
+			'no-restricted-imports': [
+				'error',
+				{
+					paths: [
+						{
+							name: 'express',
+							message:
+								'Services must not import Express; take ActorContext/typed inputs and return ServiceResult.',
+						},
+					],
+					patterns: [
+						{
+							group: ['@/app', '@/routes'],
+							message: 'Modules must not import the composition root.',
+						},
+					],
+				},
+			],
+		},
+	},
+	{
 		// CLI scripts and tests legitimately write to the console.
 		files: ['src/scripts/**/*.ts', 'tests/**/*.ts'],
 		rules: {

@@ -9,17 +9,17 @@ import fs from 'fs';
 import path from 'path';
 
 import app from '@/app';
-import User from '@/models/user.model';
-import Report from '@/models/report.model';
-import Appeal from '@/models/appeal.model';
-import Flag from '@/models/flag.model';
-import Evidence from '@/models/evidence.model';
-import Person from '@/models/person.model';
-import Institution from '@/models/institution.model';
-import AuditLog from '@/models/auditLog.model';
-import { nextCaseId } from '@/services/caseId.service';
-import { hashSecretToken } from '@/utils/secretToken';
-import { createRateLimiter } from '@/middlewares/rateLimit.middleware';
+import User from '@/modules/users/user.model';
+import Report from '@/modules/reports/report.model';
+import Appeal from '@/modules/appeals/appeal.model';
+import Flag from '@/modules/flags/flag.model';
+import Evidence from '@/modules/evidence/evidence.model';
+import Person from '@/modules/people/person.model';
+import Institution from '@/modules/institutions/institution.model';
+import AuditLog from '@/modules/admin/auditLog.model';
+import { nextCaseId } from '@/modules/reports/caseId.service';
+import { hashSecretToken } from '@/shared/lib/secretToken';
+import { createRateLimiter } from '@/shared/http/rateLimit.middleware';
 
 /**
  * Integration tests against a real (in-memory) MongoDB.
@@ -101,9 +101,7 @@ async function makeReport(
 			policyAcknowledged: true,
 			acknowledgedAt: new Date(),
 		},
-		statusHistory: [
-			{ status: 'received', source: 'test', at: new Date() },
-		],
+		statusHistory: [{ status: 'received', source: 'test', at: new Date() }],
 		...overrides,
 	});
 }
@@ -232,7 +230,7 @@ describe('health, envelope, fail-fast, rate-limit seam', () => {
 						'--import',
 						'tsx',
 						'-e',
-						"import('./src/config/environment.ts').then(()=>process.exit(0))",
+						"import('./src/shared/config/environment.ts').then(()=>process.exit(0))",
 					],
 					{
 						cwd: process.cwd(),
@@ -240,10 +238,7 @@ describe('health, envelope, fail-fast, rate-limit seam', () => {
 					},
 					(error, _stdout, stderr) => {
 						resolve({
-							code:
-								error && typeof error.code === 'number'
-									? error.code
-									: 0,
+							code: error && typeof error.code === 'number' ? error.code : 0,
 							stderr,
 						});
 					},
@@ -256,9 +251,7 @@ describe('health, envelope, fail-fast, rate-limit seam', () => {
 
 	it('rate-limit seam returns the standard 429 envelope', async () => {
 		const mini = express();
-		mini.use(
-			createRateLimiter({ windowMs: 60000, max: 2, disabled: false }),
-		);
+		mini.use(createRateLimiter({ windowMs: 60000, max: 2, disabled: false }));
 		mini.get('/', (_req, res) => res.json({ success: true, data: null }));
 		await request(mini).get('/').expect(200);
 		await request(mini).get('/').expect(200);
@@ -463,9 +456,7 @@ describe('report submission, consent, caseId, token, scope', () => {
 				.digest('hex'),
 		);
 		expect(stored?.secretTokenHash).not.toBe(created.secretToken);
-		expect(
-			(stored as unknown as JsonRecord).secretToken,
-		).toBeUndefined();
+		expect((stored as unknown as JsonRecord).secretToken).toBeUndefined();
 		expect(stored?.consent?.truthAcknowledged).toBe(true);
 		expect(stored?.consent?.policyAcknowledged).toBe(true);
 		expect(stored?.consent?.acknowledgedAt).toBeTruthy();
@@ -548,14 +539,9 @@ describe('report submission, consent, caseId, token, scope', () => {
 		const report = await makeReport({
 			assignedTo: new Types.ObjectId(modAId),
 		});
-		const blocked = await publishReport(
-			report._id.toString(),
-			modAToken,
-			{
-				publicNarrative:
-					'যোগাযোগের নম্বর ০১৭০০০০০০০০ সহ বিবরণ প্রকাশ করা হচ্ছে।',
-			},
-		);
+		const blocked = await publishReport(report._id.toString(), modAToken, {
+			publicNarrative: 'যোগাযোগের নম্বর ০১৭০০০০০০০০ সহ বিবরণ প্রকাশ করা হচ্ছে।',
+		});
 		expect(blocked.status).toBe(400);
 		expect(blocked.body.error.code).toBe('PII_BLOCKED');
 		expect(JSON.stringify(blocked.body)).not.toContain('০১৭০০০০০০০০');
@@ -569,11 +555,9 @@ describe('report submission, consent, caseId, token, scope', () => {
 		const report = await makeReport({
 			assignedTo: new Types.ObjectId(modAId),
 		});
-		const blocked = await publishReport(
-			report._id.toString(),
-			modAToken,
-			{ verificationLevel: 'official_record' },
-		);
+		const blocked = await publishReport(report._id.toString(), modAToken, {
+			verificationLevel: 'official_record',
+		});
 		expect(blocked.status).toBe(400);
 		expect(blocked.body.error.code).toBe('EVIDENCE_REQUIRED');
 
@@ -612,10 +596,7 @@ describe('report submission, consent, caseId, token, scope', () => {
 			.send({ status: 'awaiting_redaction' })
 			.expect(200);
 
-		const published = await publishReport(
-			report._id.toString(),
-			modAToken,
-		);
+		const published = await publishReport(report._id.toString(), modAToken);
 		expect(published.status).toBe(200);
 
 		const resolved = await request(app)
@@ -659,7 +640,9 @@ describe('report submission, consent, caseId, token, scope', () => {
 		await request(app)
 			.patch(`/api/v1/reports/${report._id}/redact`)
 			.set('Authorization', `Bearer ${modAToken}`)
-			.send({ narrative: 'দ্বিতীয় রিডাক্ট করা নিরাপদ বিবরণ এখানে দেওয়া হলো।' })
+			.send({
+				narrative: 'দ্বিতীয় রিডাক্ট করা নিরাপদ বিবরণ এখানে দেওয়া হলো।',
+			})
 			.expect(200);
 
 		const stored = await Report.findById(report._id)
@@ -685,9 +668,9 @@ describe('report submission, consent, caseId, token, scope', () => {
 			.set('Authorization', `Bearer ${adminToken}`)
 			.send({ moderatorId: 'auto' });
 		expect(auto.status).toBe(200);
-		expect(
-			(dataOf(auto.body).assignedTo as JsonRecord).id,
-		).not.toBe(inactiveModId);
+		expect((dataOf(auto.body).assignedTo as JsonRecord).id).not.toBe(
+			inactiveModId,
+		);
 	});
 });
 
@@ -735,8 +718,7 @@ describe('statistics, admin stats, person, institution response', () => {
 		const modMetrics = dataOf(modRes.body).metrics as JsonRecord[];
 		const adminTotal = adminMetrics.find((m) => m.key === 'total')
 			?.value as number;
-		const modTotal = modMetrics.find((m) => m.key === 'total')
-			?.value as number;
+		const modTotal = modMetrics.find((m) => m.key === 'total')?.value as number;
 		expect(modTotal).toBeLessThanOrEqual(adminTotal);
 	});
 
@@ -754,9 +736,8 @@ describe('statistics, admin stats, person, institution response', () => {
 			accusedDesignation: 'কর্মকর্তা',
 			verificationLevel: 'corroborated',
 		});
-		const { recomputePersonCounts } = await import(
-			'@/services/personLink.service'
-		);
+		const { recomputePersonCounts } =
+			await import('@/modules/people/personLink.service');
 		await recomputePersonCounts(person._id);
 
 		const publicList = await request(app).get('/api/v1/people?limit=100');
@@ -821,9 +802,7 @@ describe('statistics, admin stats, person, institution response', () => {
 				verified: true,
 			});
 		expect(created.status).toBe(201);
-		expect(dataOf(created.body).contactEmail).toBe(
-			'spokesperson@test.local',
-		);
+		expect(dataOf(created.body).contactEmail).toBe('spokesperson@test.local');
 
 		const publicList = await request(app).get(
 			`/api/v1/reports/${report._id}/institution-responses`,
@@ -844,9 +823,7 @@ describe('statistics, admin stats, person, institution response', () => {
 		const adminList = await request(app)
 			.get(`/api/v1/reports/${report._id}/institution-responses`)
 			.set('Authorization', `Bearer ${adminToken}`);
-		expect(JSON.stringify(adminList.body)).toContain(
-			'spokesperson@test.local',
-		);
+		expect(JSON.stringify(adminList.body)).toContain('spokesperson@test.local');
 	});
 });
 
@@ -1099,15 +1076,12 @@ describe('candidates auth and query hardening', () => {
 	});
 });
 
-
 describe('phase 4 contract regressions', () => {
 	it('publish requires piiAttested and records the attestation in audit', async () => {
 		const report = await makeReport();
-		const without = await publishReport(
-			report._id.toString(),
-			adminToken,
-			{ piiAttested: false },
-		);
+		const without = await publishReport(report._id.toString(), adminToken, {
+			piiAttested: false,
+		});
 		expect(without.status).toBe(400);
 		expect(without.body.error.code).toBe('PII_ATTESTATION_REQUIRED');
 
@@ -1131,14 +1105,10 @@ describe('phase 4 contract regressions', () => {
 		const report = await makeReport({ assignedTo: new Types.ObjectId(modAId) });
 		const piiNarrative =
 			'যোগাযোগের মোবাইল নম্বর 01712345678 প্রকাশ্য বিবরণে রয়ে গেছে, যা ব্যক্তিগত তথ্য।';
-		const modAttempt = await publishReport(
-			report._id.toString(),
-			modAToken,
-			{
-				publicNarrative: piiNarrative,
-				piiOverrideReason: 'জনস্বার্থে প্রকাশ প্রয়োজন বলে মনে করি',
-			},
-		);
+		const modAttempt = await publishReport(report._id.toString(), modAToken, {
+			publicNarrative: piiNarrative,
+			piiOverrideReason: 'জনস্বার্থে প্রকাশ প্রয়োজন বলে মনে করি',
+		});
 		expect(modAttempt.status).toBe(400);
 		expect(modAttempt.body.error.code).toBe('PII_BLOCKED');
 
@@ -1197,7 +1167,10 @@ describe('phase 4 contract regressions', () => {
 		const decided = await request(app)
 			.patch(`/api/v1/flags/${created.body.data.id}/status`)
 			.set('Authorization', `Bearer ${adminToken}`)
-			.send({ status: 'dismissed', resolution: 'যাচাই শেষে ভিত্তি পাওয়া যায়নি' });
+			.send({
+				status: 'dismissed',
+				resolution: 'যাচাই শেষে ভিত্তি পাওয়া যায়নি',
+			});
 		expect(decided.status).toBe(200);
 		expect(decided.body.data.reviewNotes).toBe(
 			'যাচাই শেষে ভিত্তি পাওয়া যায়নি',
@@ -1229,25 +1202,17 @@ describe('phase 4 contract regressions', () => {
 		// Partial update must not reset other fields to defaults.
 		expect(archived.body.data.category).toBe('municipality');
 
-		const publicList = await request(app).get(
-			'/api/v1/institutions?limit=100',
-		);
+		const publicList = await request(app).get('/api/v1/institutions?limit=100');
 		expect(
-			(publicList.body.data as JsonRecord[]).some(
-				(item) => item.slug === slug,
-			),
+			(publicList.body.data as JsonRecord[]).some((item) => item.slug === slug),
 		).toBe(false);
-		const publicDetail = await request(app).get(
-			`/api/v1/institutions/${slug}`,
-		);
+		const publicDetail = await request(app).get(`/api/v1/institutions/${slug}`);
 		expect(publicDetail.status).toBe(404);
 		const adminList = await request(app)
 			.get('/api/v1/institutions?status=all&limit=100')
 			.set('Authorization', `Bearer ${adminToken}`);
 		expect(
-			(adminList.body.data as JsonRecord[]).some(
-				(item) => item.slug === slug,
-			),
+			(adminList.body.data as JsonRecord[]).some((item) => item.slug === slug),
 		).toBe(true);
 	});
 
@@ -1275,7 +1240,10 @@ describe('phase 4 contract regressions', () => {
 		const official = await request(app)
 			.patch(`/api/v1/people/${slug}/visibility`)
 			.set('Authorization', `Bearer ${adminToken}`)
-			.send({ nameVisibility: 'official_record', visibility: 'official_record' });
+			.send({
+				nameVisibility: 'official_record',
+				visibility: 'official_record',
+			});
 		expect(official.status).toBe(200);
 		expect(official.body.data.nameVisibility).toBe('redacted');
 	});
@@ -1324,9 +1292,7 @@ describe('phase 4 contract regressions', () => {
 		expect(detail.status).toBe(200);
 		const publicEvidence = detail.body.data.evidence as JsonRecord[];
 		expect(publicEvidence).toHaveLength(1);
-		expect(publicEvidence[0].publicPath).toBe(
-			`/api/evidence/${id}/download`,
-		);
+		expect(publicEvidence[0].publicPath).toBe(`/api/evidence/${id}/download`);
 		expect(publicEvidence[0].originalName).toBeUndefined();
 	});
 
@@ -1353,14 +1319,10 @@ describe('phase 4 contract regressions', () => {
 
 	it('statistics accepts every frontend period', async () => {
 		for (const period of ['today', '7d', '30d', '90d', 'year', '1y']) {
-			const res = await request(app).get(
-				`/api/v1/statistics?period=${period}`,
-			);
+			const res = await request(app).get(`/api/v1/statistics?period=${period}`);
 			expect(res.status).toBe(200);
 		}
-		const invalid = await request(app).get(
-			'/api/v1/statistics?period=forever',
-		);
+		const invalid = await request(app).get('/api/v1/statistics?period=forever');
 		expect(invalid.status).toBe(400);
 	});
 
@@ -1396,6 +1358,313 @@ describe('phase 4 contract regressions', () => {
 		});
 		expect(missing.status).toBe(404);
 		expect(probe.body.error.code).toBe(missing.body.error.code);
+	});
+});
+
+describe('modular restructure + contract fixes (areas, search params, M1-M4)', () => {
+	it('GET /statistics/areas aggregates ALL published reports by area, with period', async () => {
+		const area = 'contract-area-x';
+		await makeReport({
+			status: 'published',
+			area,
+			category: 'bribery',
+			publishedAt: new Date(),
+		});
+		await makeReport({
+			status: 'published',
+			area,
+			category: 'bribery',
+			publishedAt: new Date(),
+		});
+		await makeReport({
+			status: 'published',
+			area,
+			category: 'fraud',
+			publishedAt: new Date(),
+		});
+		await makeReport({
+			status: 'published',
+			area,
+			category: 'fraud',
+			publishedAt: new Date(Date.now() - 2 * 365 * 24 * 60 * 60 * 1000),
+		});
+		await makeReport({ status: 'received', area, category: 'bribery' });
+
+		const res = await request(app).get('/api/v1/statistics/areas');
+		expect(res.status).toBe(200);
+		const data = dataOf(res.body as JsonRecord);
+		expect(typeof data.total).toBe('number');
+		const areas = data.areas as Array<JsonRecord>;
+		const entry = areas.find((a) => a.area === area);
+		expect(entry).toBeDefined();
+		expect(entry!.total).toBe(4);
+		expect((entry!.byCategory as JsonRecord).bribery).toBe(2);
+		expect((entry!.byCategory as JsonRecord).fraud).toBe(2);
+		expect((entry!.byStatus as JsonRecord).published).toBe(4);
+		// Sorted by total descending.
+		const totals = areas.map((a) => a.total as number);
+		expect(totals).toEqual([...totals].sort((x, y) => y - x));
+
+		const recent = await request(app).get('/api/v1/statistics/areas?period=7d');
+		expect(recent.status).toBe(200);
+		const recentEntry = (
+			dataOf(recent.body as JsonRecord).areas as Array<JsonRecord>
+		).find((a) => a.area === area);
+		expect(recentEntry!.total).toBe(3);
+
+		const bad = await request(app).get('/api/v1/statistics/areas?period=nope');
+		expect(bad.status).toBe(400);
+	});
+
+	it('M1: appeals/flags honour multi-value status and reason filters', async () => {
+		const marker = 'contract-m1';
+		for (const status of ['received', 'in_review', 'upheld']) {
+			const report = await makeReport({
+				status: 'published',
+				publishedAt: new Date(),
+			});
+			await Appeal.create({
+				reportId: report._id,
+				caseId: report.caseId,
+				reason: 'incorrect_info',
+				description: `${marker} appeal description text`,
+				status,
+			});
+		}
+		const badge = await request(app)
+			.get(
+				`/api/v1/appeals?status=received&status=in_review&search=${marker}&limit=1`,
+			)
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect(badge.status).toBe(200);
+		expect((badge.body.meta as JsonRecord).total).toBe(2);
+
+		const comma = await request(app)
+			.get(`/api/v1/appeals?status=received,upheld&search=${marker}`)
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((comma.body.meta as JsonRecord).total).toBe(2);
+
+		const single = await request(app)
+			.get(`/api/v1/appeals?status=upheld&search=${marker}`)
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((single.body.meta as JsonRecord).total).toBe(1);
+
+		for (const [status, reason] of [
+			['open', 'privacy_leak'],
+			['reviewed', 'misinformation'],
+			['dismissed', 'other'],
+		] as const) {
+			const report = await makeReport({
+				status: 'published',
+				publishedAt: new Date(),
+			});
+			await Flag.create({
+				reportId: report._id,
+				caseId: report.caseId,
+				reason,
+				details: `${marker} flag details`,
+				status,
+			});
+		}
+		const flags = await request(app)
+			.get(`/api/v1/flags?status=open&status=reviewed&search=${marker}`)
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((flags.body.meta as JsonRecord).total).toBe(2);
+		const flagReasons = await request(app)
+			.get(`/api/v1/flags?reason=privacy_leak,other&search=${marker}`)
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((flagReasons.body.meta as JsonRecord).total).toBe(2);
+	});
+
+	it('M2: reports list honours institution slug/id filter', async () => {
+		const institution = await Institution.create({
+			slug: 'contract-inst-x',
+			nameBn: 'কন্ট্রাক্ট প্রতিষ্ঠান এক্স',
+			category: 'local_government',
+			type: 'upazila',
+			area: 'contract-area-x',
+		});
+		await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			institutionId: institution._id,
+			institutionName: 'অন্য নাম',
+		});
+		await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			institutionName: 'কন্ট্রাক্ট প্রতিষ্ঠান এক্স',
+		});
+		await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			institutionName: 'সম্পূর্ণ আলাদা প্রতিষ্ঠান',
+		});
+
+		const bySlug = await request(app).get(
+			'/api/v1/reports?institution=contract-inst-x',
+		);
+		expect(bySlug.status).toBe(200);
+		expect((bySlug.body.meta as JsonRecord).total).toBe(2);
+
+		const byId = await request(app).get(
+			`/api/v1/reports?institutionId=${institution._id.toString()}`,
+		);
+		expect((byId.body.meta as JsonRecord).total).toBe(2);
+	});
+
+	it('M4: reports sort=most_evidence ranks by evidence count', async () => {
+		const area = 'contract-sort-area';
+		const few = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			area,
+		});
+		const many = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			area,
+		});
+		const evidenceDoc = (reportId: unknown, n: number) => ({
+			reportId,
+			type: 'image',
+			url: `/api/evidence/contract-${n}/download`,
+			filename: `contract-${n}.jpg`,
+			originalFilename: `contract-${n}.jpg`,
+			fileSize: 1024,
+			mimeType: 'image/jpeg',
+		});
+		await Evidence.create(evidenceDoc(few._id, 1));
+		await Evidence.create([
+			evidenceDoc(many._id, 2),
+			evidenceDoc(many._id, 3),
+			evidenceDoc(many._id, 4),
+		]);
+
+		const res = await request(app).get(
+			`/api/v1/reports?area=${area}&sort=most_evidence`,
+		);
+		expect(res.status).toBe(200);
+		const rows = res.body.data as Array<JsonRecord>;
+		expect(rows).toHaveLength(2);
+		expect(rows[0].caseId).toBe(many.caseId);
+		expect(rows[1].caseId).toBe(few.caseId);
+	});
+
+	it('M3: institutions list honours group filter', async () => {
+		const area = 'contract-group-area';
+		await Institution.create([
+			{
+				slug: 'contract-health-x',
+				nameBn: 'স্বাস্থ্য কেন্দ্র এক্স',
+				category: 'health',
+				type: 'hospital',
+				area,
+			},
+			{
+				slug: 'contract-union-x',
+				nameBn: 'ইউনিয়ন পরিষদ এক্স',
+				category: 'local_government',
+				type: 'union_parishad',
+				area,
+			},
+			{
+				slug: 'contract-school-x',
+				nameBn: 'বিদ্যালয় এক্স',
+				category: 'education',
+				type: 'school',
+				area,
+			},
+			{
+				slug: 'contract-other-x',
+				nameBn: 'অন্য প্রতিষ্ঠান এক্স',
+				category: 'other',
+				type: 'other',
+				area,
+			},
+		]);
+		const slugsFor = async (group: string) => {
+			const res = await request(app).get(
+				`/api/v1/institutions?area=${area}&group=${group}`,
+			);
+			expect(res.status).toBe(200);
+			return (res.body.data as Array<JsonRecord>).map((i) => i.slug);
+		};
+		expect(await slugsFor('healthcare')).toEqual(['contract-health-x']);
+		expect(await slugsFor('union_parishad')).toEqual(['contract-union-x']);
+		expect(await slugsFor('government_office')).toEqual(['contract-union-x']);
+		expect(await slugsFor('education')).toEqual(['contract-school-x']);
+		expect(await slugsFor('other')).toEqual(['contract-other-x']);
+	});
+
+	it('users/audit/people search and filter params work', async () => {
+		const adminUsers = await request(app)
+			.get('/api/v1/admin/users?search=admin@test')
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect(adminUsers.status).toBe(200);
+		expect((adminUsers.body.meta as JsonRecord).total).toBeGreaterThanOrEqual(
+			1,
+		);
+		for (const user of adminUsers.body.data as Array<JsonRecord>) {
+			expect(String(user.email)).toContain('admin@test');
+		}
+
+		const users = await request(app)
+			.get('/api/v1/users?role=Moderator&search=test.local')
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect(users.status).toBe(200);
+		expect((users.body.meta as JsonRecord).total).toBeGreaterThanOrEqual(1);
+		for (const user of users.body.data as Array<JsonRecord>) {
+			expect(user.role).toBe('Moderator');
+		}
+
+		const admin = await User.findOne({ email: 'admin@test.local' })
+			.select('_id')
+			.lean();
+		await AuditLog.create([
+			{
+				userId: admin!._id,
+				action: 'contract:test_action',
+				targetType: 'report',
+				targetId: 'contract-target-new',
+			},
+			{
+				userId: admin!._id,
+				action: 'contract:test_action',
+				targetType: 'report',
+				targetId: 'contract-target-old',
+				createdAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000),
+			},
+		]);
+		const auditSearch = await request(app)
+			.get('/api/v1/admin/audit-logs?search=contract:test_action')
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((auditSearch.body.meta as JsonRecord).total).toBe(2);
+		const from = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+		const auditFrom = await request(app)
+			.get(
+				`/api/v1/admin/audit-logs?search=contract:test_action&from=${encodeURIComponent(from)}`,
+			)
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((auditFrom.body.meta as JsonRecord).total).toBe(1);
+		const to = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+		const auditTo = await request(app)
+			.get(
+				`/api/v1/admin/audit-logs?search=contract:test_action&to=${encodeURIComponent(to)}`,
+			)
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((auditTo.body.meta as JsonRecord).total).toBe(1);
+
+		await Person.create({
+			slug: 'contract-person-x',
+			name: 'কন্ট্রাক্ট ব্যক্তি এক্স',
+			nameVisibility: 'published',
+		});
+		const people = await request(app).get(
+			`/api/v1/people?search=${encodeURIComponent('কন্ট্রাক্ট ব্যক্তি')}&page=1&limit=5`,
+		);
+		expect(people.status).toBe(200);
+		expect((people.body.meta as JsonRecord).total).toBe(1);
 	});
 });
 
