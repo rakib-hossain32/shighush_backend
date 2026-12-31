@@ -7,7 +7,19 @@ export interface IPerson extends Document {
 	institutionId?: Types.ObjectId;
 	institutionSlug?: string;
 	publicNote?: string;
-	nameVisibility: 'hidden' | 'published' | 'redacted';
+	/**
+	 * Canonical disclosure states:
+	 * - hidden: never public (Admin only)
+	 * - published: name public after moderator approval
+	 *   (frontend vocabulary: approved)
+	 * - official_record: name public on the basis of an official record
+	 *   (frontend vocabulary: official_record) — PUBLIC, like published
+	 * - redacted: legacy value, Admin-only / fail-closed. It used to be
+	 *   the (inverted) storage target of official_record, which hid the
+	 *   person instead of publishing; such rows stay non-public until an
+	 *   Admin explicitly re-chooses a state.
+	 */
+	nameVisibility: 'hidden' | 'published' | 'official_record' | 'redacted';
 	reportCount: number;
 	verifiedCount: number;
 	createdAt: Date;
@@ -22,10 +34,10 @@ const personSchema = new Schema<IPerson>(
 		institutionId: { type: Schema.Types.ObjectId, ref: 'Institution' },
 		institutionSlug: { type: String, trim: true, maxlength: 100 },
 		publicNote: { type: String, trim: true, maxlength: 1000 },
-		nameVisibility: { 
-			type: String, 
-			enum: ['hidden', 'published', 'redacted'], 
-			default: 'hidden' 
+		nameVisibility: {
+			type: String,
+			enum: ['hidden', 'published', 'official_record', 'redacted'],
+			default: 'hidden'
 		},
 		reportCount: { type: Number, default: 0, min: 0 },
 		verifiedCount: { type: Number, default: 0, min: 0 },

@@ -40,6 +40,12 @@ import {
 	notifyReportStatusChange,
 } from '@/modules/notifications/mail.service';
 import { escapeRegExp, paginationMeta } from '@/shared/lib/pagination';
+import {
+	REPORTER_MESSAGE_BODY_MAX,
+	REPORTER_MESSAGE_MAX,
+	transformReporterMessages,
+	type ReporterMessageLike,
+} from '@/modules/reports/reporterMessages';
 
 /** List query for GET /reports (controller parses raw query params). */
 export interface ListReportsQuery {
@@ -152,6 +158,9 @@ interface ReportLike {
 		body: string;
 		at: Date;
 	}>;
+	reporterMessages?: ReporterMessageLike[];
+	/** Verified redacted_public evidence with a real derivative. */
+	publicEvidenceCount?: number;
 	redactionNotes?: string;
 	piiFindings?: string[];
 	consent?: unknown;
@@ -178,9 +187,12 @@ function assignedIdOf(report: ReportLike): string | undefined {
 /**
  * Whitelist transform — the ONLY way report data leaves the API.
  * Public fields are always present; internal fields (raw narrative,
- * moderator notes, PII findings, consent record, assignment) are added
- * only for Admin / assigned-or-unassigned Moderator. Secret token hash
- * is never selected and never serialised.
+ * moderator notes, PII findings, consent record, assignment, and the
+ * submitted accused name/designation, service name and reference
+ * number) are added only for Admin / assigned-or-unassigned
+ * Moderator. Accused identity reaches the public ONLY through the
+ * moderator-approved people registry, never via a report payload.
+ * Secret token hash is never selected and never serialised.
  */
 function transformReport(
 	report: ReportLike,
@@ -254,12 +266,10 @@ function transformReport(
 		moneyAmount: report.moneyAmount,
 		moneyType: report.moneyType,
 		officialFee: report.officialFee,
-		accusedName: report.accusedName,
-		accusedDesignation: report.accusedDesignation,
-		serviceName: report.serviceName,
-		referenceNumber: report.referenceNumber,
 		enableAnonymousInbox: Boolean(report.enableAnonymousInbox),
 		evidence: [],
+		/** Count only; list rows never embed evidence files. */
+		publicEvidenceCount: report.publicEvidenceCount ?? 0,
 		responses: options.responses ?? [],
 		timeline: buildTimeline(
 			{
@@ -289,6 +299,10 @@ function transformReport(
 	const assigned = report.assignedTo;
 	return {
 		...base,
+		accusedName: report.accusedName,
+		accusedDesignation: report.accusedDesignation,
+		serviceName: report.serviceName,
+		referenceNumber: report.referenceNumber,
 		rawNarrative: report.rawNarrative || report.narrative || '',
 		assignedTo: assigned
 			? {
@@ -311,6 +325,10 @@ function transformReport(
 			body: note.body,
 			at: note.at,
 		})),
+		// Reporter-facing inbox thread (staff view of the same messages
+		// the token holder sees on /track). Internal notes stay above.
+		reporterMessages: transformReporterMessages(report.reporterMessages),
+		messages: transformReporterMessages(report.reporterMessages),
 		redactionNotes: report.redactionNotes,
 		piiFindings: report.piiFindings || [],
 		consent: report.consent,
@@ -444,6 +462,39 @@ export async function createReport(
 				'রিপোর্ট সফলভাবে জমা হয়েছে। রিভিউ করার পর প্রকাশ করা হবে।',
 		},
 	};
+}
+
+/**
+ * Attach `publicEvidenceCount` to a page of reports in ONE aggregate.
+ * Definition matches the public detail surface exactly: verified +
+ * redacted_public + a metadata-stripped derivative actually exists.
+ * Private/unverified evidence is never counted publicly.
+ */
+async function attachPublicEvidenceCounts(
+	reports: ReportLike[],
+): Promise<void> {
+	if (reports.length === 0) return;
+	const ids = reports.map((report) => report._id);
+	const rows = await Evidence.aggregate([
+		{
+			$match: {
+				reportId: { $in: ids },
+				visibility: 'redacted_public',
+				verified: true,
+				redactedStorageKey: { $exists: true, $nin: [null, ''] },
+			},
+		},
+		{ $group: { _id: '$reportId', count: { $sum: 1 } } },
+	]);
+	const byReport = new Map(
+		rows.map((row: { _id: unknown; count: number }) => [
+			String(row._id),
+			row.count,
+		]),
+	);
+	for (const report of reports) {
+		report.publicEvidenceCount = byReport.get(String(report._id)) ?? 0;
+	}
 }
 
 /**
@@ -622,6 +673,7 @@ export async function listReports(
 		]);
 	}
 
+	await attachPublicEvidenceCounts(reports as ReportLike[]);
 	return {
 		data: reports.map((report) =>
 			transformReport(report as ReportLike, {
@@ -701,6 +753,8 @@ async function getReportDetail(
 		),
 	});
 
+	await attachPublicEvidenceCounts([reportLike]);
+	transformed.publicEvidenceCount = reportLike.publicEvidenceCount ?? 0;
 	if (internal) {
 		const evidence = await Evidence.find({ reportId: report._id })
 			.sort({ createdAt: -1 })
@@ -712,20 +766,26 @@ async function getReportDetail(
 			type: item.type,
 			visibility: item.visibility ?? 'private',
 			verified: item.verified,
+			hasRedactedCopy: Boolean(item.redactedStorageKey),
 			reviewPath: `/api/evidence/${String(item._id)}/download`,
-			...(item.visibility === 'redacted_public'
+			// A public path exists only when a real metadata-stripped
+			// derivative exists — the flag alone is not enough.
+			...(item.visibility === 'redacted_public' && item.redactedStorageKey
 				? { publicPath: `/api/evidence/${String(item._id)}/download` }
 				: {}),
 			detail: `${Math.ceil(item.fileSize / 1024)} KB`,
 		}));
-	} else if (report.status === 'published') {
-		// Public surface: only evidence a moderator explicitly verified and
-		// marked redacted_public. Original filenames (which can carry PII)
-		// are never exposed; a generic title is used instead.
+	} else if (['published', 'resolved'].includes(report.status)) {
+		// Public surface: only evidence a moderator explicitly verified,
+		// marked redacted_public AND for which a metadata-stripped
+		// derivative actually exists (the public download serves only
+		// that copy, never the original). Original filenames (which can
+		// carry PII) are never exposed; a generic title is used instead.
 		const evidence = await Evidence.find({
 			reportId: report._id,
 			visibility: 'redacted_public',
 			verified: true,
+			redactedStorageKey: { $exists: true, $nin: [null, ''] },
 		})
 			.sort({ createdAt: -1 })
 			.limit(Constants.EVIDENCE.MAX_PER_REPORT)
@@ -737,7 +797,7 @@ async function getReportDetail(
 			visibility: 'redacted_public',
 			verified: true,
 			publicPath: `/api/evidence/${String(item._id)}/download`,
-			detail: `${Math.ceil(item.fileSize / 1024)} KB`,
+			detail: `${Math.ceil((item.redactedFileSize ?? item.fileSize) / 1024)} KB`,
 		}));
 	}
 
@@ -801,6 +861,18 @@ const updateStatusSchema = z
 		publicNarrative: z.string().trim().max(20000).optional(),
 		redactionNotes: z.string().trim().max(2000).optional(),
 		moderatorNote: z.string().trim().max(2000).optional(),
+		/**
+		 * Reporter-facing message delivered to the secret-token inbox.
+		 * Required for needs_info/rejected/removed so the reporter
+		 * always learns what is needed / why. Distinct from the
+		 * internal moderatorNote, which is never sent to them.
+		 */
+		reporterMessage: z
+			.string()
+			.trim()
+			.min(1)
+			.max(REPORTER_MESSAGE_BODY_MAX)
+			.optional(),
 		expectedUpdatedAt: z.string().datetime().optional(),
 		/**
 		 * Moderator attestation that the public text was checked for
@@ -848,6 +920,7 @@ export async function updateReportStatus(
 		summary,
 		redactionNotes,
 		moderatorNote,
+		reporterMessage,
 		publicNarrative,
 		expectedUpdatedAt,
 		piiAttested,
@@ -898,14 +971,16 @@ export async function updateReportStatus(
 
 	if (
 		['rejected', 'removed', 'needs_info'].includes(newStatus) &&
-		!moderatorNote
+		!reporterMessage
 	) {
 		throw new ApiError(
 			400,
-			'সিদ্ধান্তের কারণ লিখুন।',
+			newStatus === 'needs_info'
+				? 'অভিযোগকারীর কাছে কোন তথ্য চাইছেন তা reporterMessage-এ লিখুন — এটি তার গোপন ইনবক্সে যাবে।'
+				: 'সিদ্ধান্তের কারণ reporterMessage-এ লিখুন — এটি অভিযোগকারীর গোপন ইনবক্সে যাবে।',
+			[{ field: 'reporterMessage', message: 'অভিযোগকারীর জন্য বার্তা আবশ্যক' }],
 			true,
-			true,
-			'VALIDATION_ERROR',
+			'REPORTER_MESSAGE_REQUIRED',
 		);
 	}
 
@@ -1056,6 +1131,18 @@ export async function updateReportStatus(
 			at: new Date(),
 		});
 	}
+	if (reporterMessage) {
+		report.reporterMessages = report.reporterMessages || [];
+		if (report.reporterMessages.length < REPORTER_MESSAGE_MAX) {
+			report.reporterMessages.push({
+				from: 'moderator',
+				body: reporterMessage,
+				kind: newStatus === 'needs_info' ? 'needs_info' : 'status_decision',
+				author: new Types.ObjectId(user.id),
+				at: new Date(),
+			});
+		}
+	}
 	if (newStatus === 'published') {
 		report.publishedAt = new Date();
 		report.reviewedBy = new Types.ObjectId(user.id);
@@ -1088,6 +1175,7 @@ export async function updateReportStatus(
 			to: newStatus,
 			decision,
 			verificationLevel,
+			reporterMessageSent: Boolean(reporterMessage),
 			...(newStatus === 'published'
 				? {
 						piiAttestation: {
@@ -1398,6 +1486,93 @@ export async function redactReport(
 			narrative: report.narrative,
 			piiFindings: report.piiFindings,
 			updatedAt: report.updatedAt.toISOString(),
+		},
+	};
+}
+
+const moderatorMessageSchema = z
+	.object({
+		body: z.string().trim().min(1).max(REPORTER_MESSAGE_BODY_MAX).optional(),
+		message: z
+			.string()
+			.trim()
+			.min(1)
+			.max(REPORTER_MESSAGE_BODY_MAX)
+			.optional(),
+		reporterMessage: z
+			.string()
+			.trim()
+			.min(1)
+			.max(REPORTER_MESSAGE_BODY_MAX)
+			.optional(),
+	})
+	.strict()
+	.refine((v) => Boolean(v.body || v.message || v.reporterMessage), {
+		message: 'বার্তা লিখুন',
+		path: ['body'],
+	});
+
+/**
+ * Staff → reporter inbox message without a status change
+ * (POST /reports/:id/messages, assigned Moderator or Admin).
+ * Delivered to the token holder on the track endpoint; audited as
+ * `report:message` (body itself is not copied into the audit log).
+ */
+export async function sendModeratorMessage(
+	actor: ActorContext,
+	id: string,
+	body: unknown,
+): Promise<ServiceResult> {
+	const user = actor.user!;
+	if (!Types.ObjectId.isValid(String(id))) throw notFound();
+	const parsed = moderatorMessageSchema.safeParse(body ?? {});
+	if (!parsed.success) throw validationError(parsed.error);
+	const text = (parsed.data.body ||
+		parsed.data.message ||
+		parsed.data.reporterMessage) as string;
+
+	const report = await Report.findById(id);
+	if (!report) throw notFound();
+	assertReviewAccess(report, user);
+	report.reporterMessages = report.reporterMessages || [];
+	if (report.reporterMessages.length >= REPORTER_MESSAGE_MAX) {
+		throw new ApiError(
+			409,
+			'এই কেসে বার্তার সীমা পূর্ণ হয়ে গেছে।',
+			true,
+			true,
+			'MESSAGE_LIMIT_REACHED',
+		);
+	}
+	report.reporterMessages.push({
+		from: 'moderator',
+		body: text,
+		kind: 'moderator_message',
+		author: new Types.ObjectId(user.id),
+		at: new Date(),
+	});
+	await report.save();
+
+	await writeAuditLog({
+		userId: user.id,
+		action: 'report:message',
+		targetType: 'report',
+		targetId: report._id.toString(),
+		details: { status: report.status, messageLength: text.length },
+		ipAddress: actor.ipAddress,
+		userAgent: actor.userAgent,
+	});
+
+	return {
+		status: Constants.HTTP_STATUS.CREATED,
+		data: {
+			id: report._id.toString(),
+			caseId: report.caseId,
+			status: report.status,
+			reporterMessages: transformReporterMessages(
+				report.reporterMessages,
+			),
+			messages: transformReporterMessages(report.reporterMessages),
 		},
 	};
 }

@@ -4,30 +4,35 @@ import type { ReportAction } from '@/shared/domain/enums';
 import { recordStatusEvent } from '@/modules/reports/timeline';
 import { recomputeInstitutionCounts } from '@/modules/institutions/institutionLink.service';
 import { recomputePersonCountsForAccusedName } from '@/modules/people/personLink.service';
+import { isAppealableStatus } from '@/modules/reports/reporterMessages';
 
 /**
- * Apply a staff appeal/flag decision to the report itself.
- *  - remove:        published report leaves the public surface (status removed)
- *  - redact_review: published report returns to under_review for redaction
- *                   (also leaves the public surface until re-published)
+ * Apply an EXPLICIT staff appeal/flag decision to the report itself.
+ *  - remove:        publicly visible report leaves the public surface
+ *                   (status removed; the record is kept, never deleted)
+ *  - redact_review: publicly visible report returns to under_review
+ *                   for redaction (leaves the public surface until
+ *                   re-published)
  *  - none:          report untouched
- * Returns the report's status before/after, or null if report is gone.
+ *
+ * Applies to every publicly visible status (published / resolved /
+ * archived — the same set appeals may be filed against). A report
+ * already off the public surface is left as-is and `applied:false`
+ * is returned so callers/UI never claim an effect that did not happen.
  */
 export async function applyReportAction(input: {
 	reportId: Types.ObjectId | string;
 	action: ReportAction;
 	actorId: string;
 	source: 'appeal' | 'flag';
-}): Promise<{ from: string; to: string } | null> {
+}): Promise<{ from: string; to: string; applied: boolean } | null> {
 	const report = await Report.findById(input.reportId);
 	if (!report) return null;
 	const from = report.status;
-	if (input.action === 'none') return { from, to: from };
+	if (input.action === 'none') return { from, to: from, applied: false };
 
 	const to = input.action === 'remove' ? 'removed' : 'under_review';
-	// Only a published report changes state; unpublished ones are already
-	// off the public surface and stay in the moderation queue as-is.
-	if (report.status === 'published') {
+	if (isAppealableStatus(report.status)) {
 		report.status = to as typeof report.status;
 		// Back into the queue means no longer published; the history
 		// event below preserves the record. Re-publication sets a fresh
@@ -44,7 +49,7 @@ export async function applyReportAction(input: {
 		await report.save();
 		await recomputeInstitutionCounts(report.institutionId);
 		await recomputePersonCountsForAccusedName(report.accusedName);
-		return { from, to };
+		return { from, to, applied: true };
 	}
-	return { from, to: from };
+	return { from, to: from, applied: false };
 }

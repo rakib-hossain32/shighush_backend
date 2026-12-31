@@ -18,6 +18,18 @@ export interface IEvidence extends Document {
 	verified: boolean;
 	/** private (default) or redacted_public (moderator-approved public copy). */
 	visibility: 'private' | 'redacted_public';
+	/**
+	 * Redacted public derivative (metadata-stripped copy), created when a
+	 * moderator marks the evidence redacted_public. The public download
+	 * serves ONLY this file — never the original. Absent = no public copy
+	 * exists and the public endpoint must refuse.
+	 */
+	redactedStorageProvider?: 'local' | 'cloudinary';
+	redactedStorageKey?: string;
+	redactedFilename?: string;
+	redactedMimeType?: string;
+	redactedFileSize?: number;
+	redactedAt?: Date;
 	verifiedBy?: Types.ObjectId;
 	verifiedAt?: Date;
 	createdAt: Date;
@@ -49,6 +61,15 @@ const evidenceSchema = new Schema<IEvidence>(
 			enum: ['private', 'redacted_public'],
 			default: 'private',
 		},
+		redactedStorageProvider: {
+			type: String,
+			enum: ['local', 'cloudinary'],
+		},
+		redactedStorageKey: { type: String, maxlength: 500 },
+		redactedFilename: { type: String, maxlength: 255 },
+		redactedMimeType: { type: String, maxlength: 120 },
+		redactedFileSize: { type: Number, min: 0, max: 10 * 1024 * 1024 },
+		redactedAt: { type: Date },
 		verifiedBy: { type: Schema.Types.ObjectId, ref: 'User' },
 		verifiedAt: { type: Date },
 	},

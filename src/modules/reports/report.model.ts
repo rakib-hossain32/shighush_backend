@@ -84,6 +84,25 @@ export interface IReport extends Document {
 		body: string;
 		at: Date;
 	}>;
+	/**
+	 * Reporter-facing inbox thread (moderator ↔ reporter), delivered
+	 * only via the secret-token track endpoint or to scoped staff.
+	 * Distinct from the internal moderatorNotes above, which must
+	 * never reach the reporter. `author` is staff-internal and is
+	 * never serialised to the reporter.
+	 */
+	reporterMessages?: Array<{
+		from: 'moderator' | 'reporter';
+		body: string;
+		kind:
+			| 'status_decision'
+			| 'needs_info'
+			| 'moderator_message'
+			| 'reporter_reply'
+			| 'appeal_decision';
+		author?: Types.ObjectId;
+		at: Date;
+	}>;
 	redactionNotes?: string;
 	piiFindings: string[];
 	/** Real status-change events; the public/track timeline is built from this. */
@@ -203,6 +222,29 @@ const reportSchema = new Schema<IReport>(
 			{
 				author: { type: Schema.Types.ObjectId, ref: 'User' },
 				body: { type: String, maxlength: 2000 },
+				at: { type: Date, default: Date.now },
+			},
+		],
+		reporterMessages: [
+			{
+				from: {
+					type: String,
+					enum: ['moderator', 'reporter'],
+					required: true,
+				},
+				body: { type: String, required: true, maxlength: 3000 },
+				kind: {
+					type: String,
+					enum: [
+						'status_decision',
+						'needs_info',
+						'moderator_message',
+						'reporter_reply',
+						'appeal_decision',
+					],
+					default: 'moderator_message',
+				},
+				author: { type: Schema.Types.ObjectId, ref: 'User' },
 				at: { type: Date, default: Date.now },
 			},
 		],

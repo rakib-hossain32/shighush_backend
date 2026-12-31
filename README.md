@@ -240,11 +240,11 @@ requestId }`. List meta: `{ page, limit, total, totalPages }`.
 | `GET /reports` | প্রকাশিত রিপোর্টের তালিকা |
 | `GET /reports/case/:caseId` | Case ID দিয়ে রিপোর্ট |
 | `GET /reports/track/:caseId` | কেস ট্র্যাকিং — `X-Report-Token` header (query token নয়) |
-| `GET /institutions` · `GET /institutions/:slug` | প্রতিষ্ঠান registry ও প্রোফাইল (live published counts) |
+| `GET /institutions` · `GET /institutions/:slug` | প্রতিষ্ঠান registry ও প্রোফাইল — live counts + `metrics` (byCategory/byStatus/byVerification, টাকা requested/paid আলাদা + median, evidence/response rate, recent-90, trend); detail-এ published `responses` |
 | `GET /institutions/mentions` | Public mentions aggregate (published only) |
-| `GET /people` · `GET /people/:slug` | ব্যক্তি-রেকর্ড (published only) |
-| `GET /statistics` | Published aggregates |
-| `GET /statistics/areas` | Per-area published counts — map aggregation, server-side |
+| `GET /people` · `GET /people/:slug` | ব্যক্তি-রেকর্ড (published only) — `institution {id,nameBn,slug}`; detail-এ `metrics` + `reportsMeta` |
+| `GET /statistics` | Published-ever (published+resolved) aggregates — period-aware trend, mentioned-institution count, টাকা split/median/সঠিক গড়, byStatus, previousPeriod |
+| `GET /statistics/areas` | Per-area map aggregation — ১৯ canonical এলাকা zero-filled, non-canonical রিপোর্ট `unknown` bucket-এ (rawAreas সহ), টাকা/যাচাই/প্রমাণ/response টাইল ডেটা |
 | `GET /reports/:id/institution-responses` | Institution right-to-reply (public) |
 | `POST /appeals` | আপিল জমা (rate-limited) |
 | `POST /flags` | Flag জমা (rate-limited) |

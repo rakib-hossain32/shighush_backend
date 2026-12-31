@@ -161,3 +161,23 @@ export const redactReport = async (
 		next(err);
 	}
 };
+
+/** Staff → reporter inbox message (no status change). */
+export const sendModeratorMessage = async (
+	req: Request,
+	res: Response,
+	next: NextFunction,
+): Promise<void> => {
+	try {
+		sendResult(
+			res,
+			await reportService.sendModeratorMessage(
+				actorFrom(req),
+				String(req.params.id ?? ''),
+				req.body,
+			),
+		);
+	} catch (err) {
+		next(err);
+	}
+};

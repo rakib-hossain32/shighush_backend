@@ -7,8 +7,9 @@ import {
 	updateReportStatus,
 	assignReport,
 	redactReport,
+	sendModeratorMessage,
 } from '@/modules/reports/report.controller';
-import { trackCase } from '@/modules/reports/track.controller';
+import { trackCase, replyToCase } from '@/modules/reports/track.controller';
 import {
 	createInstitutionResponse,
 	listInstitutionResponses,
@@ -33,6 +34,8 @@ router.get('/', optionalAuth, listReports); // Public gets published; authentica
 router.get('/case/:caseId', optionalAuth, getReportByCaseId); // By case ID (শি-০০১)
 // Private tracking — secret token via X-Report-Token header only.
 router.get('/track/:caseId', trackRateLimit, trackCase);
+// Reporter reply / additional info (needs_info is not a dead end).
+router.post('/track/:caseId/messages', trackRateLimit, replyToCase);
 router.get('/:id', optionalAuth, getReportById); // By MongoDB ID
 
 // Protected routes
@@ -58,6 +61,14 @@ router.post(
 	createInstitutionResponse,
 );
 router.get('/:id/institution-responses', optionalAuth, listInstitutionResponses);
+
+// Staff → reporter inbox message without a status change.
+router.post(
+	'/:id/messages',
+	authenticate,
+	authorize('report:review'),
+	sendModeratorMessage,
+);
 
 router.patch(
 	'/:id/redact',

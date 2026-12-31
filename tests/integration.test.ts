@@ -586,7 +586,11 @@ describe('report submission, consent, caseId, token, scope', () => {
 		const needsInfo = await request(app)
 			.patch(`/api/v1/reports/${report._id}/status`)
 			.set('Authorization', `Bearer ${modAToken}`)
-			.send({ decision: 'request_info', moderatorNote: 'আরও তথ্য দিন' });
+			.send({
+				decision: 'request_info',
+				moderatorNote: 'অভ্যন্তরীণ: আরও তথ্য দিন',
+				reporterMessage: 'অনুগ্রহ করে ঘটনার তারিখ ও রসিদের ছবি দিন।',
+			});
 		expect(needsInfo.status).toBe(200);
 		expect(dataOf(needsInfo.body).status).toBe('needs_info');
 
@@ -891,6 +895,8 @@ describe('appeal and flag scope, effect, final-state guard', () => {
 			.send({
 				status: 'upheld',
 				resolution: 'ব্যক্তিগত তথ্য থাকায় নথি সরানো হলো',
+				// Explicit choice — uphold never removes silently.
+				reportAction: 'remove',
 			});
 		expect(upheld.status).toBe(200);
 		const storedReport = await Report.findById(report._id).lean();
@@ -1245,7 +1251,11 @@ describe('phase 4 contract regressions', () => {
 				visibility: 'official_record',
 			});
 		expect(official.status).toBe(200);
-		expect(official.body.data.nameVisibility).toBe('redacted');
+		// official_record means "name published on official-record basis" —
+		// it must NOT be stored as the non-public 'redacted'.
+		expect(official.body.data.nameVisibility).toBe('official_record');
+		const publicOfficial = await request(app).get(`/api/v1/people/${slug}`);
+		expect(publicOfficial.status).toBe(200);
 	});
 
 	it('evidence visibility gates public download', async () => {
@@ -1280,20 +1290,22 @@ describe('phase 4 contract regressions', () => {
 		);
 		expect([401, 403, 404]).toContain(privateDownload.status);
 
+		// The stored file does not exist, so no metadata-stripped
+		// derivative can be created: marking public must refuse
+		// honestly instead of flagging the (missing) original.
 		const madePublic = await request(app)
 			.patch(`/api/v1/evidence/${id}/verify`)
 			.set('Authorization', `Bearer ${adminToken}`)
 			.send({ verified: true, visibility: 'redacted_public' });
-		expect(madePublic.status).toBe(200);
+		expect(madePublic.status).toBe(422);
+		expect(madePublic.body.error.code).toBe('REDACTED_COPY_FAILED');
 
 		const detail = await request(app).get(
 			`/api/v1/reports/${report._id.toString()}`,
 		);
 		expect(detail.status).toBe(200);
 		const publicEvidence = detail.body.data.evidence as JsonRecord[];
-		expect(publicEvidence).toHaveLength(1);
-		expect(publicEvidence[0].publicPath).toBe(`/api/evidence/${id}/download`);
-		expect(publicEvidence[0].originalName).toBeUndefined();
+		expect(publicEvidence).toHaveLength(0);
 	});
 
 	it('institution response accepts institutionSlug and institutionName', async () => {
@@ -1395,22 +1407,36 @@ describe('modular restructure + contract fixes (areas, search params, M1-M4)', (
 		const data = dataOf(res.body as JsonRecord);
 		expect(typeof data.total).toBe('number');
 		const areas = data.areas as Array<JsonRecord>;
-		const entry = areas.find((a) => a.area === area);
+		// Non-canonical areas are bucketed honestly as `unknown`
+		// (never silently dropped), with raw stored values listed.
+		const entry = areas.find((a) => a.area === 'unknown');
 		expect(entry).toBeDefined();
-		expect(entry!.total).toBe(4);
-		expect((entry!.byCategory as JsonRecord).bribery).toBe(2);
-		expect((entry!.byCategory as JsonRecord).fraud).toBe(2);
-		expect((entry!.byStatus as JsonRecord).published).toBe(4);
-		// Sorted by total descending.
+		expect(entry!.isCanonical).toBe(false);
+		const raw = (entry!.rawAreas as Array<JsonRecord>).find(
+			(row) => row.area === area,
+		);
+		expect(raw!.count).toBe(4);
+		expect((entry!.byCategory as JsonRecord).bribery).toBeGreaterThanOrEqual(2);
+		expect((entry!.byStatus as JsonRecord).published).toBeGreaterThanOrEqual(4);
+		// All 19 canonical areas present (zero-filled) and rows reconcile.
+		expect(areas.filter((a) => a.isCanonical === true)).toHaveLength(19);
 		const totals = areas.map((a) => a.total as number);
+		expect(totals.reduce((sum, value) => sum + value, 0)).toBe(data.total);
+		expect(
+			(data.canonicalTotal as number) + (data.unknownTotal as number),
+		).toBe(data.total);
+		// Sorted by total descending.
 		expect(totals).toEqual([...totals].sort((x, y) => y - x));
 
 		const recent = await request(app).get('/api/v1/statistics/areas?period=7d');
 		expect(recent.status).toBe(200);
 		const recentEntry = (
 			dataOf(recent.body as JsonRecord).areas as Array<JsonRecord>
-		).find((a) => a.area === area);
-		expect(recentEntry!.total).toBe(3);
+		).find((a) => a.area === 'unknown');
+		const recentRaw = (recentEntry!.rawAreas as Array<JsonRecord>).find(
+			(row) => row.area === area,
+		);
+		expect(recentRaw!.count).toBe(3);
 
 		const bad = await request(app).get('/api/v1/statistics/areas?period=nope');
 		expect(bad.status).toBe(400);
@@ -1665,6 +1691,682 @@ describe('modular restructure + contract fixes (areas, search params, M1-M4)', (
 		);
 		expect(people.status).toBe(200);
 		expect((people.body.meta as JsonRecord).total).toBe(1);
+	});
+});
+
+describe('P0 security: accused identity, evidence derivative, people visibility', () => {
+	const ACCUSED = 'গোপননাম পরীক্ষা ব্যক্তি';
+	const DESIGNATION = 'গোপন পদবি পরীক্ষা';
+
+	it('accused name/designation/service/reference absent from every public payload', async () => {
+		const report = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			area: 'p0-accused-area',
+			accusedName: ACCUSED,
+			accusedDesignation: DESIGNATION,
+			serviceName: 'গোপন সেবা পরীক্ষা',
+			referenceNumber: 'REF-SECRET-123',
+		});
+
+		const list = await request(app).get(
+			'/api/v1/reports?area=p0-accused-area&limit=10',
+		);
+		expect(list.status).toBe(200);
+		const rows = list.body.data as JsonRecord[];
+		expect(rows.length).toBeGreaterThan(0);
+		for (const row of rows) {
+			expect(row).not.toHaveProperty('accusedName');
+			expect(row).not.toHaveProperty('accusedDesignation');
+			expect(row).not.toHaveProperty('serviceName');
+			expect(row).not.toHaveProperty('referenceNumber');
+			expect(row).not.toHaveProperty('accused');
+		}
+		expect(JSON.stringify(list.body)).not.toContain(ACCUSED);
+		expect(JSON.stringify(list.body)).not.toContain(DESIGNATION);
+		expect(JSON.stringify(list.body)).not.toContain('REF-SECRET-123');
+
+		const detail = await request(app).get(
+			`/api/v1/reports/${report._id.toString()}`,
+		);
+		expect(detail.status).toBe(200);
+		expect(dataOf(detail.body)).not.toHaveProperty('accusedName');
+		expect(dataOf(detail.body)).not.toHaveProperty('accusedDesignation');
+		expect(JSON.stringify(detail.body)).not.toContain(ACCUSED);
+		expect(JSON.stringify(detail.body)).not.toContain(DESIGNATION);
+
+		const byCase = await request(app).get(
+			`/api/v1/reports/case/${encodeURIComponent(report.caseId)}`,
+		);
+		expect(byCase.status).toBe(200);
+		expect(JSON.stringify(byCase.body)).not.toContain(ACCUSED);
+
+		// Statistics: public and Moderator views carry no accused identity.
+		for (const token of [undefined, modAToken]) {
+			const stats = token
+				? await request(app)
+						.get('/api/v1/statistics')
+						.set('Authorization', `Bearer ${token}`)
+				: await request(app).get('/api/v1/statistics');
+			expect(stats.status).toBe(200);
+			expect(dataOf(stats.body).byAccused).toEqual([]);
+			expect(JSON.stringify(stats.body)).not.toContain(ACCUSED);
+			expect(JSON.stringify(stats.body)).not.toContain(DESIGNATION);
+		}
+		const areas = await request(app).get('/api/v1/statistics/areas');
+		expect(JSON.stringify(areas.body)).not.toContain(ACCUSED);
+
+		// Staff internal view is unchanged: Admin still sees the fields.
+		const adminDetail = await request(app)
+			.get(`/api/v1/reports/${report._id.toString()}`)
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect(adminDetail.status).toBe(200);
+		expect(dataOf(adminDetail.body).accusedName).toBe(ACCUSED);
+		expect(dataOf(adminDetail.body).accusedDesignation).toBe(DESIGNATION);
+	});
+
+	it('public evidence download serves only the EXIF-stripped derivative', async () => {
+		const report = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+		});
+		const segment = (marker: number, payload: Buffer) => {
+			const header = Buffer.alloc(4);
+			header[0] = 0xff;
+			header[1] = marker;
+			header.writeUInt16BE(payload.length + 2, 2);
+			return Buffer.concat([header, payload]);
+		};
+		const jpeg = Buffer.concat([
+			Buffer.from([0xff, 0xd8]),
+			segment(0xe1, Buffer.from('Exif\0\0GPS-SECRET-MARKER', 'latin1')),
+			segment(0xe0, Buffer.from('JFIF\0', 'latin1')),
+			segment(0xda, Buffer.from([0x01, 0x01, 0x00])),
+			Buffer.from([0x11, 0x22, 0xff, 0xd9]),
+		]);
+		const uploaded = await request(app)
+			.post(`/api/v1/reports/${report._id}/evidence`)
+			.set('X-Report-Token', 'known-test-token')
+			.attach('file', jpeg, {
+				filename: 'photo.jpg',
+				contentType: 'image/jpeg',
+			});
+		expect(uploaded.status).toBe(201);
+		const evidenceId = dataOf(uploaded.body).id as string;
+		expect(dataOf(uploaded.body).hasRedactedCopy).toBe(false);
+
+		// Private: public download refused.
+		await request(app)
+			.get(`/api/v1/evidence/${evidenceId}/download`)
+			.expect(401);
+
+		const madePublic = await request(app)
+			.patch(`/api/v1/evidence/${evidenceId}/verify`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ verified: true, visibility: 'redacted_public' });
+		expect(madePublic.status).toBe(200);
+		expect(dataOf(madePublic.body).hasRedactedCopy).toBe(true);
+
+		// Public download: derivative only — no EXIF marker, not original.
+		const publicDownload = await request(app)
+			.get(`/api/v1/evidence/${evidenceId}/download`)
+			.buffer(true)
+			.parse((res, callback) => {
+				const chunks: Buffer[] = [];
+				res.on('data', (chunk: Buffer) => chunks.push(chunk));
+				res.on('end', () => callback(null, Buffer.concat(chunks)));
+			});
+		expect(publicDownload.status).toBe(200);
+		const publicBody = (publicDownload.body as Buffer).toString('latin1');
+		expect(publicBody).not.toContain('GPS-SECRET-MARKER');
+		expect(publicBody).toContain('JFIF');
+		expect(publicBody.length).toBeLessThan(jpeg.length);
+
+		// Public report detail lists it with a public path.
+		const detail = await request(app).get(
+			`/api/v1/reports/${report._id.toString()}`,
+		);
+		const publicEvidence = detail.body.data.evidence as JsonRecord[];
+		expect(publicEvidence).toHaveLength(1);
+		expect(publicEvidence[0].publicPath).toBe(
+			`/api/evidence/${evidenceId}/download`,
+		);
+
+		// Moderator/Admin access to the ORIGINAL is unchanged.
+		const adminDownload = await request(app)
+			.get(`/api/v1/evidence/${evidenceId}/download`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.buffer(true)
+			.parse((res, callback) => {
+				const chunks: Buffer[] = [];
+				res.on('data', (chunk: Buffer) => chunks.push(chunk));
+				res.on('end', () => callback(null, Buffer.concat(chunks)));
+			});
+		expect(adminDownload.status).toBe(200);
+		expect((adminDownload.body as Buffer).toString('latin1')).toContain(
+			'GPS-SECRET-MARKER',
+		);
+
+		// Un-verifying removes the derivative and the public path.
+		const unverified = await request(app)
+			.patch(`/api/v1/evidence/${evidenceId}/verify`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ verified: false });
+		expect(unverified.status).toBe(200);
+		expect(dataOf(unverified.body).hasRedactedCopy).toBe(false);
+		await request(app)
+			.get(`/api/v1/evidence/${evidenceId}/download`)
+			.expect(401);
+	});
+
+	it('legacy redacted_public flag without derivative: public download refuses, never original', async () => {
+		const report = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+		});
+		const legacy = await Evidence.create({
+			reportId: report._id,
+			type: 'image',
+			filename: 'legacy.jpg',
+			originalFilename: 'legacy.jpg',
+			mimeType: 'image/jpeg',
+			fileSize: 10,
+			url: '/api/evidence/legacy/download',
+			storageKey: 'legacy.jpg',
+			verified: true,
+			visibility: 'redacted_public',
+		});
+		const res = await request(app).get(
+			`/api/v1/evidence/${legacy._id.toString()}/download`,
+		);
+		expect(res.status).toBe(403);
+		expect(res.body.error.code).toBe('REDACTED_COPY_NOT_AVAILABLE');
+
+		const detail = await request(app).get(
+			`/api/v1/reports/${report._id.toString()}`,
+		);
+		expect(detail.body.data.evidence as JsonRecord[]).toHaveLength(0);
+	});
+
+	it('non-image evidence cannot be marked redacted_public', async () => {
+		const report = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+		});
+		const pdf = await Evidence.create({
+			reportId: report._id,
+			type: 'document',
+			filename: 'doc.pdf',
+			originalFilename: 'doc.pdf',
+			mimeType: 'application/pdf',
+			fileSize: 10,
+			url: '/api/evidence/doc/download',
+			storageKey: 'doc.pdf',
+			verified: true,
+			visibility: 'private',
+		});
+		const res = await request(app)
+			.patch(`/api/v1/evidence/${pdf._id.toString()}/verify`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ verified: true, visibility: 'redacted_public' });
+		expect(res.status).toBe(422);
+		expect(res.body.error.code).toBe('REDACTED_COPY_UNSUPPORTED');
+		const stored = await Evidence.findById(pdf._id).lean();
+		expect(stored?.visibility).toBe('private');
+	});
+
+	it('people visibility: published + official_record public, hidden + legacy redacted Admin-only', async () => {
+		await Person.create([
+			{ slug: 'p0-hidden', name: 'পি০ লুকানো', nameVisibility: 'hidden' },
+			{
+				slug: 'p0-published',
+				name: 'পি০ প্রকাশিত',
+				nameVisibility: 'published',
+			},
+			{
+				slug: 'p0-official',
+				name: 'পি০ সরকারি নথি',
+				nameVisibility: 'official_record',
+			},
+			{
+				slug: 'p0-legacy-redacted',
+				name: 'পি০ পুরনো রিডাক্টেড',
+				nameVisibility: 'redacted',
+			},
+		]);
+
+		const publicList = await request(app).get('/api/v1/people?limit=100');
+		const publicSlugs = (publicList.body.data as JsonRecord[]).map(
+			(row) => row.slug,
+		);
+		expect(publicSlugs).toContain('p0-published');
+		expect(publicSlugs).toContain('p0-official');
+		expect(publicSlugs).not.toContain('p0-hidden');
+		expect(publicSlugs).not.toContain('p0-legacy-redacted');
+		expect(JSON.stringify(publicList.body)).not.toContain('পি০ লুকানো');
+
+		const modList = await request(app)
+			.get('/api/v1/people?limit=100')
+			.set('Authorization', `Bearer ${modAToken}`);
+		const modSlugs = (modList.body.data as JsonRecord[]).map(
+			(row) => row.slug,
+		);
+		expect(modSlugs).toContain('p0-official');
+		expect(modSlugs).not.toContain('p0-hidden');
+		expect(modSlugs).not.toContain('p0-legacy-redacted');
+
+		await request(app).get('/api/v1/people/p0-official').expect(200);
+		await request(app).get('/api/v1/people/p0-published').expect(200);
+		await request(app).get('/api/v1/people/p0-hidden').expect(404);
+		await request(app).get('/api/v1/people/p0-legacy-redacted').expect(404);
+		await request(app)
+			.get('/api/v1/people/p0-hidden')
+			.set('Authorization', `Bearer ${modAToken}`)
+			.expect(404);
+		await request(app)
+			.get('/api/v1/people/p0-hidden')
+			.set('Authorization', `Bearer ${adminToken}`)
+			.expect(200);
+		await request(app)
+			.get('/api/v1/people/p0-legacy-redacted')
+			.set('Authorization', `Bearer ${adminToken}`)
+			.expect(200);
+
+		// Admin choosing official_record via the API publishes the name.
+		const created = await request(app)
+			.post('/api/v1/people')
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ fullName: 'পি০ এপিআই সরকারি', nameVisibility: 'hidden' });
+		expect(created.status).toBe(201);
+		const slug = created.body.data.slug as string;
+		await request(app).get(`/api/v1/people/${slug}`).expect(404);
+		const patched = await request(app)
+			.patch(`/api/v1/people/${slug}/visibility`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ nameVisibility: 'official_record' });
+		expect(patched.status).toBe(200);
+		expect(patched.body.data.nameVisibility).toBe('official_record');
+		await request(app).get(`/api/v1/people/${slug}`).expect(200);
+
+		// Hiding again removes public access.
+		await request(app)
+			.patch(`/api/v1/people/${slug}/visibility`)
+			.set('Authorization', `Bearer ${adminToken}`)
+			.send({ nameVisibility: 'hidden' })
+			.expect(200);
+		await request(app).get(`/api/v1/people/${slug}`).expect(404);
+	});
+
+	it('person detail reports carry no accusedName/accusedDesignation keys', async () => {
+		const person = await Person.create({
+			slug: 'p0-detail-person',
+			name: 'পি০ বিস্তারিত ব্যক্তি',
+			designation: 'কর্মকর্তা',
+			nameVisibility: 'official_record',
+		});
+		void person;
+		await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			accusedName: 'পি০ বিস্তারিত ব্যক্তি',
+			accusedDesignation: 'কর্মকর্তা',
+		});
+		const detail = await request(app).get('/api/v1/people/p0-detail-person');
+		expect(detail.status).toBe(200);
+		const reports = dataOf(detail.body).reports as JsonRecord[];
+		expect(reports.length).toBeGreaterThan(0);
+		for (const row of reports) {
+			expect(row).not.toHaveProperty('accusedName');
+			expect(row).not.toHaveProperty('accusedDesignation');
+		}
+	});
+});
+
+
+describe('reporter inbox, needs_info reply, appeal rules, audit slugs, overview counts', () => {
+	it('needs_info delivers reporterMessage (not internal note) and reporter reply re-queues', async () => {
+		const report = await makeReport({
+			assignedTo: new Types.ObjectId(modAId),
+			enableAnonymousInbox: false,
+		});
+		// Internal note alone is not a reporter-facing question.
+		const missing = await request(app)
+			.patch(`/api/v1/reports/${report._id}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({ decision: 'request_info', moderatorNote: 'শুধু অভ্যন্তরীণ নোট' });
+		expect(missing.status).toBe(400);
+		expect(missing.body.error.code).toBe('REPORTER_MESSAGE_REQUIRED');
+
+		const needsInfo = await request(app)
+			.patch(`/api/v1/reports/${report._id}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({
+				decision: 'request_info',
+				moderatorNote: 'অভ্যন্তরীণ গোপন যুক্তি',
+				reporterMessage: 'রসিদের ছবি ও ঘটনার সঠিক তারিখ পাঠান।',
+			});
+		expect(needsInfo.status).toBe(200);
+
+		const track = await request(app)
+			.get(`/api/v1/reports/track/${encodeURIComponent(report.caseId)}`)
+			.set('X-Report-Token', 'known-test-token');
+		expect(track.status).toBe(200);
+		const tracked = dataOf(track.body);
+		expect(tracked.status).toBe('needs_info');
+		expect(tracked.canReply).toBe(true);
+		expect(tracked.appealEligible).toBe(false);
+		expect(tracked.reporterMessage).toBe('রসিদের ছবি ও ঘটনার সঠিক তারিখ পাঠান।');
+		const messages = tracked.messages as JsonRecord[];
+		expect(messages).toHaveLength(1);
+		expect(messages[0].from).toBe('moderator');
+		expect(messages[0].kind).toBe('needs_info');
+		expect(JSON.stringify(track.body)).not.toContain('অভ্যন্তরীণ গোপন যুক্তি');
+		expect(JSON.stringify(track.body)).not.toContain('moderatorNote');
+
+		await request(app)
+			.post(
+				`/api/v1/reports/track/${encodeURIComponent(report.caseId)}/messages`,
+			)
+			.set('X-Report-Token', 'wrong-token')
+			.send({ body: 'ভুল টোকেনে উত্তর' })
+			.expect(403);
+
+		const reply = await request(app)
+			.post(
+				`/api/v1/reports/track/${encodeURIComponent(report.caseId)}/messages`,
+			)
+			.set('X-Report-Token', 'known-test-token')
+			.send({ body: 'তারিখ ১ ডিসেম্বর, রসিদের ছবি প্রমাণে যোগ করেছি।' });
+		expect(reply.status).toBe(201);
+		expect(dataOf(reply.body).status).toBe('under_review');
+		expect(dataOf(reply.body).previousStatus).toBe('needs_info');
+		expect((dataOf(reply.body).messages as JsonRecord[]).length).toBe(2);
+
+		// Staff see the reporter reply on the internal detail.
+		const detail = await request(app)
+			.get(`/api/v1/reports/${report._id}`)
+			.set('Authorization', `Bearer ${modAToken}`);
+		expect(detail.status).toBe(200);
+		const staffMessages = dataOf(detail.body).reporterMessages as JsonRecord[];
+		expect(staffMessages.map((m) => m.from)).toEqual([
+			'moderator',
+			'reporter',
+		]);
+
+		// Standalone staff message: assigned moderator only.
+		await request(app)
+			.post(`/api/v1/reports/${report._id}/messages`)
+			.set('Authorization', `Bearer ${modBToken}`)
+			.send({ body: 'অন্য মডারেটরের বার্তা' })
+			.expect(403);
+		const staffMsg = await request(app)
+			.post(`/api/v1/reports/${report._id}/messages`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({ body: 'ধন্যবাদ, তথ্য পেয়েছি। যাচাই চলছে।' });
+		expect(staffMsg.status).toBe(201);
+		const trackAgain = await request(app)
+			.get(`/api/v1/reports/track/${encodeURIComponent(report.caseId)}`)
+			.set('X-Report-Token', 'known-test-token');
+		expect((dataOf(trackAgain.body).messages as JsonRecord[]).length).toBe(3);
+		expect(dataOf(trackAgain.body).reporterMessage).toBe(
+			'ধন্যবাদ, তথ্য পেয়েছি। যাচাই চলছে।',
+		);
+	});
+
+	it('rejected reporter sees the reason; closed case rejects replies honestly', async () => {
+		const report = await makeReport({
+			assignedTo: new Types.ObjectId(modAId),
+		});
+		const rejected = await request(app)
+			.patch(`/api/v1/reports/${report._id}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({
+				decision: 'reject',
+				reporterMessage: 'একই ঘটনার নথি ইতিমধ্যে প্রকাশিত আছে।',
+			});
+		expect(rejected.status).toBe(200);
+		const track = await request(app)
+			.get(`/api/v1/reports/track/${encodeURIComponent(report.caseId)}`)
+			.set('X-Report-Token', 'known-test-token');
+		expect(dataOf(track.body).canReply).toBe(false);
+		expect(dataOf(track.body).reporterMessage).toContain('ইতিমধ্যে প্রকাশিত');
+		const reply = await request(app)
+			.post(
+				`/api/v1/reports/track/${encodeURIComponent(report.caseId)}/messages`,
+			)
+			.set('X-Report-Token', 'known-test-token')
+			.send({ body: 'আরও তথ্য দিতে চাই' });
+		expect(reply.status).toBe(409);
+		expect(reply.body.error.code).toBe('REPORT_CLOSED');
+	});
+
+	it('appeal accepts published/resolved/archived and Case ID spellings, not unpublished', async () => {
+		for (const status of ['resolved', 'archived'] as const) {
+			const report = await makeReport({
+				status,
+				publishedAt: new Date(),
+			});
+			const digits = report.caseId.replace(/[^০-৯]/g, '');
+			const latin = digits.replace(/[০-৯]/g, (d) =>
+				String('০১২৩৪৫৬৭৮৯'.indexOf(d)),
+			);
+			const created = await request(app).post('/api/v1/appeals').send({
+				// Track CTA / typed spelling must resolve to the same case.
+				caseId: `SHI-${latin}`,
+				reason: 'incorrect_info',
+				description: 'প্রকাশিত তথ্যে একটি ভুল আছে, সংশোধন প্রয়োজন।',
+			});
+			expect(created.status).toBe(201);
+			expect(dataOf(created.body).caseId).toBe(report.caseId);
+			expect(dataOf(created.body).reportStatus).toBe(status);
+			expect(dataOf(created.body).contactEmailStored).toBe(false);
+			expect(typeof dataOf(created.body).mailConfigured).toBe('boolean');
+
+			const track = await request(app)
+				.get(`/api/v1/reports/track/${encodeURIComponent(report.caseId)}`)
+				.set('X-Report-Token', 'known-test-token');
+			expect(dataOf(track.body).appealEligible).toBe(true);
+			expect(dataOf(track.body).publicSlug).toBe(report.caseId);
+		}
+		const unpublished = await makeReport({ status: 'needs_info' });
+		await request(app)
+			.post('/api/v1/appeals')
+			.send({
+				caseId: unpublished.caseId,
+				reason: 'incorrect_info',
+				description: 'অপ্রকাশিত নথির জন্য আপিল করা যাবে না।',
+			})
+			.expect(404);
+	});
+
+	it('appeal uphold requires explicit reportAction and never removes silently', async () => {
+		const report = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+			assignedTo: new Types.ObjectId(modAId),
+		});
+		const created = await request(app).post('/api/v1/appeals').send({
+			reportSlug: report.caseId,
+			reason: 'incorrect_info',
+			description: 'তারিখটি ভুল ছাপা হয়েছে, সংশোধন করে আবার প্রকাশ করুন।',
+		});
+		expect(created.status).toBe(201);
+		const appealId = dataOf(created.body).id as string;
+
+		const detail = await request(app)
+			.get(`/api/v1/appeals/${appealId}`)
+			.set('Authorization', `Bearer ${modAToken}`);
+		expect(dataOf(detail.body).reportStatus).toBe('published');
+		expect(dataOf(detail.body).suggestedReportAction).toBe('redact_review');
+		expect(dataOf(detail.body).reportActionOptions).toEqual([
+			'remove',
+			'redact_review',
+			'none',
+		]);
+
+		const silent = await request(app)
+			.patch(`/api/v1/appeals/${appealId}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({ status: 'upheld', resolution: 'ভুলটি স্বীকার করা হলো' });
+		expect(silent.status).toBe(400);
+		expect(silent.body.error.code).toBe('REPORT_ACTION_REQUIRED');
+		expect((await Report.findById(report._id).lean())?.status).toBe(
+			'published',
+		);
+		expect((await Appeal.findById(appealId).lean())?.status).toBe('received');
+
+		const explicitNone = await request(app)
+			.patch(`/api/v1/appeals/${appealId}/status`)
+			.set('Authorization', `Bearer ${modAToken}`)
+			.send({
+				status: 'upheld',
+				resolution: 'তারিখ সংশোধনের নোট যোগ করা হলো, নথি থাকবে',
+				reportAction: 'none',
+			});
+		expect(explicitNone.status).toBe(200);
+		expect(
+			(dataOf(explicitNone.body).reportEffect as JsonRecord).applied,
+		).toBe(false);
+		expect((await Report.findById(report._id).lean())?.status).toBe(
+			'published',
+		);
+
+		const audit = await AuditLog.findOne({
+			action: 'appeal:status_change',
+			targetId: appealId,
+		}).sort({ createdAt: -1 });
+		const details = audit?.details as JsonRecord;
+		expect(details.reportAction).toBe('none');
+		expect(details.reportActionExplicit).toBe(true);
+
+		// Reporter learns the appeal outcome in the token inbox.
+		const track = await request(app)
+			.get(`/api/v1/reports/track/${encodeURIComponent(report.caseId)}`)
+			.set('X-Report-Token', 'known-test-token');
+		const kinds = (dataOf(track.body).messages as JsonRecord[]).map(
+			(m) => m.kind,
+		);
+		expect(kinds).toContain('appeal_decision');
+	});
+
+	it('audit-log filter accepts dotted, colon and legacy slugs; search finds actor', async () => {
+		const report = await makeReport({});
+		await publishReport(report._id.toString(), adminToken);
+
+		for (const action of [
+			'report.publish',
+			'report:moderate:publish',
+			'report.moderate.publish',
+		]) {
+			const res = await request(app)
+				.get(
+					`/api/v1/admin/audit-logs?action=${encodeURIComponent(action)}&limit=100`,
+				)
+				.set('Authorization', `Bearer ${adminToken}`);
+			expect(res.status).toBe(200);
+			const rows = res.body.data as JsonRecord[];
+			expect(rows.length).toBeGreaterThan(0);
+			expect(rows.every((row) => row.action === 'report.publish')).toBe(true);
+			expect(rows.every((row) => row.rawAction === 'report:moderate:publish')).toBe(
+				true,
+			);
+		}
+
+		const appealLogs = await request(app)
+			.get('/api/v1/admin/audit-logs?action=appeal.decision&limit=100')
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((appealLogs.body.data as JsonRecord[]).length).toBeGreaterThan(0);
+		expect(
+			(appealLogs.body.data as JsonRecord[])[0].summary,
+		).toContain('আপিলের সিদ্ধান্ত');
+
+		const byActor = await request(app)
+			.get('/api/v1/admin/audit-logs?search=Admin&limit=100')
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect((byActor.body.data as JsonRecord[]).length).toBeGreaterThan(0);
+	});
+
+	it('reports list/detail send publicEvidenceCount matching the public surface', async () => {
+		const report = await makeReport({
+			status: 'published',
+			publishedAt: new Date(),
+		});
+		const base = {
+			reportId: report._id,
+			type: 'image',
+			url: '/api/v1/evidence/x/download',
+			filename: 'x.png',
+			originalFilename: 'x.png',
+			fileSize: 100,
+			mimeType: 'image/png',
+		};
+		await Evidence.create([
+			// Counted: verified + redacted_public + real derivative.
+			{
+				...base,
+				visibility: 'redacted_public',
+				verified: true,
+				redactedStorageKey: 'redacted/x.png',
+			},
+			// Not counted: private, unverified, or flag without derivative.
+			{ ...base, visibility: 'private', verified: true },
+			{
+				...base,
+				visibility: 'redacted_public',
+				verified: false,
+				redactedStorageKey: 'redacted/y.png',
+			},
+			{ ...base, visibility: 'redacted_public', verified: true },
+		]);
+
+		const list = await request(app).get('/api/v1/reports?limit=100');
+		expect(list.status).toBe(200);
+		const row = (list.body.data as JsonRecord[]).find(
+			(item) => item.id === report._id.toString(),
+		);
+		expect(row?.publicEvidenceCount).toBe(1);
+
+		const detail = await request(app).get(
+			`/api/v1/reports/${report._id.toString()}`,
+		);
+		expect(detail.status).toBe(200);
+		expect(dataOf(detail.body).publicEvidenceCount).toBe(1);
+		expect((dataOf(detail.body).evidence as JsonRecord[]).length).toBe(1);
+	});
+
+	it('overview counts are true totals, not capped-sample lengths', async () => {
+		for (let i = 0; i < 12; i += 1) {
+			await makeReport({ status: 'received', piiFindings: ['phone'] });
+		}
+		const res = await request(app)
+			.get('/api/v1/admin/stats')
+			.set('Authorization', `Bearer ${adminToken}`);
+		expect(res.status).toBe(200);
+		const data = dataOf(res.body);
+		const counts = data.counts as JsonRecord;
+		expect(data.scope).toBe('all');
+		expect(counts.piiCount as number).toBeGreaterThanOrEqual(12);
+		expect(data.piiCount).toBe(counts.piiCount);
+		expect((data.piiAlerts as JsonRecord[]).length).toBeLessThanOrEqual(10);
+		expect(data.piiAlertsTruncated).toBe(true);
+		expect(typeof counts.appealsPending).toBe('number');
+		expect(typeof counts.appealsUrgent).toBe('number');
+		expect(typeof counts.flagsOpen).toBe('number');
+		expect(counts.todayTimezone).toBe('Asia/Dhaka');
+		const metrics = data.metrics as JsonRecord[];
+		expect(metrics.find((m) => m.key === 'pii')?.value).toBe(counts.piiCount);
+		expect(metrics.find((m) => m.key === 'published')?.value).toBe(
+			counts.published,
+		);
+		expect(counts.publishedOrResolved).toBe(
+			(counts.published as number) + (counts.resolved as number),
+		);
+
+		const modRes = await request(app)
+			.get('/api/v1/admin/stats')
+			.set('Authorization', `Bearer ${modAToken}`);
+		expect(dataOf(modRes.body).scope).toBe('moderator');
+		expect(dataOf(modRes.body).scopeLabel).toBeTruthy();
 	});
 });
 

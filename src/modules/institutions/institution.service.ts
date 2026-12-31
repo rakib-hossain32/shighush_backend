@@ -2,7 +2,23 @@ import { Types } from 'mongoose';
 import { createHash, randomBytes } from 'crypto';
 import { z } from 'zod';
 import Institution from '@/modules/institutions/institution.model';
+import InstitutionResponse from '@/modules/institutions/institutionResponse.model';
+import {
+	transformInstitutionResponse,
+	type InstitutionResponseLike,
+} from '@/modules/institutions/institutionResponse.service';
 import Report from '@/modules/reports/report.model';
+import {
+	PUBLIC_REPORT_STATUSES,
+	computeReportMetrics,
+	type MetricReportRow,
+	type ReportMetrics,
+} from '@/shared/lib/reportMetrics';
+import {
+	loadEvidenceResponseCounts,
+	loadEvidenceSets,
+	loadPublishedResponses,
+} from '@/modules/statistics/metricsData';
 import { writeAuditLog } from '@/modules/admin/audit.service';
 import { Constants } from '@/shared/config/constants';
 import ApiError from '@/shared/errors/ApiError';
@@ -157,6 +173,55 @@ function validationError(error: z.ZodError): ApiError {
 	);
 }
 
+const METRIC_FIELDS =
+	'caseId title category status verificationLevel area institutionId institutionName institutionNameUnknown moneyAmount moneyType officialFee publishedAt createdAt serviceName';
+
+/**
+ * Live metrics for a set of institutions, grouped in one pass over
+ * their published-ever (published + resolved) reports. This is the
+ * `metrics` object the frontend InstitutionMetrics type expects —
+ * byCategory/byStatus/byVerification, money split requested/paid/
+ * unknown with median, evidence/response rates, recent-90 and a
+ * 12-month trend — computed server-side over ALL linked reports,
+ * never back-filled client-side from the latest 10.
+ */
+async function loadInstitutionMetrics(
+	ids: Array<Types.ObjectId | string>,
+): Promise<Map<string, { metrics: ReportMetrics; rows: MetricReportRow[] }>> {
+	const result = new Map<
+		string,
+		{ metrics: ReportMetrics; rows: MetricReportRow[] }
+	>();
+	if (ids.length === 0) return result;
+	const rows = (await Report.find({
+		institutionId: { $in: ids },
+		status: { $in: [...PUBLIC_REPORT_STATUSES] },
+	})
+		.select(METRIC_FIELDS)
+		.lean()) as MetricReportRow[];
+	const reportIds = rows.map((row) => String(row._id));
+	const [evidenceSets, responses] = await Promise.all([
+		loadEvidenceSets(reportIds),
+		loadPublishedResponses(reportIds),
+	]);
+	const byInstitution = new Map<string, MetricReportRow[]>();
+	for (const id of ids) byInstitution.set(String(id), []);
+	for (const row of rows) {
+		const group = byInstitution.get(String(row.institutionId));
+		if (group) group.push(row);
+	}
+	for (const [id, group] of byInstitution) {
+		result.set(id, {
+			rows: group,
+			metrics: computeReportMetrics(group, {
+				evidence: evidenceSets,
+				responses,
+			}),
+		});
+	}
+	return result;
+}
+
 /**
  * List institutions (PUBLIC)
  * Canonical list shape: { success, data: [...], meta: {page,limit,total,totalPages} }
@@ -210,13 +275,20 @@ export async function listInstitutions(
 		Institution.countDocuments(filters),
 	]);
 
-	const counts = await liveInstitutionCounts(institutions.map((i) => i._id));
+	const [counts, metricsById] = await Promise.all([
+		liveInstitutionCounts(institutions.map((i) => i._id)),
+		loadInstitutionMetrics(institutions.map((i) => i._id)),
+	]);
 	return {
 		data: institutions.map((inst) => ({
 			...inst,
+			// Published-only live counts (registry semantics, unchanged).
 			reportCount: counts.get(String(inst._id))?.reportCount ?? 0,
 			verifiedReportCount:
 				counts.get(String(inst._id))?.verifiedReportCount ?? 0,
+			// Published-ever metrics; metrics.totalReports may exceed
+			// reportCount by the resolved reports in byStatus.
+			metrics: metricsById.get(String(inst._id))?.metrics,
 		})),
 		meta: paginationMeta(page, limit, total),
 	};
@@ -254,29 +326,102 @@ export async function getInstitutionBySlug(
 		);
 	}
 
-	// Get related published reports
-	const reports = await Report.find({
-		institutionId: institution._id,
-		status: 'published',
-	})
-		.sort({ publishedAt: -1 })
-		.limit(10)
-		.select(
-			'caseId title summary category status area institutionName incidentDate verificationLevel publishedAt',
-		)
-		.lean();
+	// Related published-ever reports (published + resolved, so a
+	// resolved report stays on the institution's record).
+	const [reports, counts, metricsById] = await Promise.all([
+		Report.find({
+			institutionId: institution._id,
+			status: { $in: [...PUBLIC_REPORT_STATUSES] },
+		})
+			.sort({ publishedAt: -1 })
+			.limit(10)
+			.select(
+				'caseId title summary category status area institutionId institutionName incidentDate verificationLevel publishedAt updatedAt moneyAmount moneyType officialFee',
+			)
+			.lean(),
+		liveInstitutionCounts([institution._id]),
+		loadInstitutionMetrics([institution._id]),
+	]);
+	const loaded = metricsById.get(String(institution._id));
+	const metrics = loaded?.metrics;
+	const metricRows = loaded?.rows ?? [];
+	const reportById = new Map(metricRows.map((row) => [String(row._id), row]));
 
-	const counts = await liveInstitutionCounts([institution._id]);
+	// Published right-to-reply responses for this institution: linked
+	// directly by institutionId, or attached to one of its public
+	// reports (older responses may carry no institutionId). Hidden
+	// responses and contact details never leave through here.
+	const responseFilter = {
+		status: 'published',
+		$or: [
+			{ institutionId: institution._id },
+			{ reportId: { $in: metricRows.map((row) => row._id) } },
+		],
+	};
+	const RESPONSE_LIMIT = 20;
+	const [responseRows, responseTotal, verifiedResponseTotal, badgeCounts] =
+		await Promise.all([
+			InstitutionResponse.find(responseFilter)
+				.sort({ respondedAt: -1 })
+				.limit(RESPONSE_LIMIT)
+				.lean(),
+			InstitutionResponse.countDocuments(responseFilter),
+			InstitutionResponse.countDocuments({
+				...responseFilter,
+				verified: true,
+			}),
+			loadEvidenceResponseCounts(reports.map((r) => r._id)),
+		]);
+	const responses = responseRows.map((row) => {
+		const report = reportById.get(String(row.reportId));
+		return {
+			...transformInstitutionResponse(row as InstitutionResponseLike),
+			institutionId: String(institution._id),
+			institutionSlug: institution.slug,
+			institutionName: institution.nameBn,
+			reportCaseId: report?.caseId,
+			reportSlug: report?.caseId,
+			reportTitle: report?.title,
+		};
+	});
+	// metrics.responses.count is the institution's full published
+	// response total; reportsAnswered/rate stay scoped to its public
+	// reports (the honest denominator).
+	if (metrics) {
+		metrics.responses = {
+			...metrics.responses,
+			count: responseTotal,
+			verifiedCount: verifiedResponseTotal,
+			latestAt:
+				responseRows.length > 0
+					? new Date(responseRows[0].respondedAt).toISOString()
+					: metrics.responses.latestAt,
+		};
+	}
+
 	return {
 		data: {
 			...institution,
 			reportCount: counts.get(String(institution._id))?.reportCount ?? 0,
 			verifiedReportCount:
 				counts.get(String(institution._id))?.verifiedReportCount ?? 0,
+			metrics,
+			responses,
+			responsesMeta: {
+				total: responseTotal,
+				returned: responses.length,
+				limit: RESPONSE_LIMIT,
+			},
 			recentReports: reports.map((r) => ({
 				...r,
 				id: String(r._id),
 				slug: r.caseId,
+				evidenceCount:
+					badgeCounts.get(String(r._id))?.evidenceCount ?? 0,
+				publicEvidenceCount:
+					badgeCounts.get(String(r._id))?.publicEvidenceCount ?? 0,
+				responseCount:
+					badgeCounts.get(String(r._id))?.responseCount ?? 0,
 			})),
 		},
 	};

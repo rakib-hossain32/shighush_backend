@@ -18,9 +18,14 @@ import {
 import { escapeRegExp, paginationMeta } from '@/shared/lib/pagination';
 import { applyReportAction } from '@/modules/reports/reportAction.service';
 import {
+	mailConfigured,
 	notifyAdminNewAppealOrFlag,
 	notifyAppealDecision,
 } from '@/modules/notifications/mail.service';
+import {
+	REPORTER_MESSAGE_MAX,
+	isAppealableStatus,
+} from '@/modules/reports/reporterMessages';
 
 /** List query (page/limit + status/reason/search filters). */
 export interface ListQuery {
@@ -43,7 +48,12 @@ export interface ListQuery {
 
 const createAppealSchema = z
 	.object({
-		caseId: z.string().trim().min(1).max(40),
+		// Canonical Case ID (শি-০০৪২); Latin/bare-number spellings are
+		// normalised by caseIdLookupValues. reportSlug/slug are accepted
+		// aliases so a track/report-page CTA prefill can never diverge.
+		caseId: z.string().trim().min(1).max(40).optional(),
+		reportSlug: z.string().trim().min(1).max(40).optional(),
+		slug: z.string().trim().min(1).max(40).optional(),
 		reason: z.string().transform((v, ctx) => {
 			const normalised = normaliseAppealReason(v);
 			if (!normalised) {
@@ -70,6 +80,10 @@ const createAppealSchema = z
 	.refine((v) => Boolean(v.description || v.detail), {
 		message: 'আপিলের বিবরণ লিখুন',
 		path: ['description'],
+	})
+	.refine((v) => Boolean(v.caseId || v.reportSlug || v.slug), {
+		message: 'Case ID দিন',
+		path: ['caseId'],
 	});
 
 function validationError(error: z.ZodError): ApiError {
@@ -113,6 +127,7 @@ interface AppealLike {
 		title?: string;
 		category?: string;
 		institutionName?: string;
+		status?: string;
 	};
 }
 
@@ -141,6 +156,16 @@ function transformAppeal(appeal: AppealLike) {
 		status: normaliseAppealStatus(appeal.status) ?? 'received',
 		resolution: appeal.resolution,
 		reportAction: appeal.reportAction,
+		/** Current report status, so staff see the effect before deciding. */
+		reportStatus: report?.status,
+		/**
+		 * Suggested (never auto-applied) report effect for an upheld
+		 * appeal. Staff must still send reportAction explicitly.
+		 */
+		suggestedReportAction: suggestedReportAction(
+			normaliseAppealReason(appeal.reason) ?? 'other',
+		),
+		reportActionOptions: [...REPORT_ACTIONS],
 		receivedAt:
 			appeal.createdAt instanceof Date
 				? appeal.createdAt.toISOString()
@@ -156,16 +181,22 @@ function transformAppeal(appeal: AppealLike) {
 export async function createAppeal(body: unknown): Promise<ServiceResult> {
 	const result = createAppealSchema.safeParse(body);
 	if (!result.success) throw validationError(result.error);
-	const { caseId, reason, contactEmail } = result.data;
+	const { reason, contactEmail } = result.data;
+	const caseId = (result.data.caseId ||
+		result.data.reportSlug ||
+		result.data.slug) as string;
 	const description = (result.data.description ||
 		result.data.detail) as string;
 
 	const report = await Report.findOne({
 		caseId: { $in: caseIdLookupValues(caseId) },
 	}).select('_id status caseId');
-	// Same response for missing and unpublished reports: sequential
-	// case IDs must not be usable to probe for unpublished reports.
-	if (!report || report.status !== 'published') {
+	// Appeals are accepted for every publicly visible status
+	// (published / resolved / archived) — the same set the track and
+	// report pages show an appeal CTA for. Same response for missing
+	// and non-public reports: sequential case IDs must not be usable
+	// to probe for unpublished reports.
+	if (!report || !isAppealableStatus(report.status)) {
 		throw new ApiError(
 			Constants.HTTP_STATUS.NOT_FOUND,
 			'এই Case ID দিয়ে প্রকাশিত কোনো নথি পাওয়া যায়নি।',
@@ -224,7 +255,11 @@ export async function createAppeal(body: unknown): Promise<ServiceResult> {
 			caseId: appeal.caseId,
 			reason: appeal.reason,
 			status: appeal.status,
+			reportStatus: report.status,
 			notification: notification.status,
+			/** Honest decision-email expectation for the success screen. */
+			contactEmailStored: Boolean(contactEmail),
+			mailConfigured: mailConfigured(),
 		},
 		message: 'আপিল জমা হয়েছে। রিভিউ করার পর জানানো হবে।',
 	};
@@ -312,6 +347,7 @@ export async function listAppeals(
 							title: 1,
 							category: 1,
 							institutionName: 1,
+							status: 1,
 							assignedTo: 1,
 						},
 					},
@@ -396,12 +432,15 @@ const updateAppealSchema = z
 	})
 	.strict();
 
-function defaultReportAction(
-	reason: AppealReason,
-	status: AppealStatus,
-): ReportAction {
-	if (status !== 'upheld') return 'none';
-	return reason === 'institution_response' ? 'none' : 'remove';
+/**
+ * Suggestion only — shown to staff so the consequence is visible
+ * before they choose. It is NEVER applied silently: an upheld appeal
+ * must carry an explicit reportAction (see updateAppealStatus).
+ */
+function suggestedReportAction(reason: AppealReason): ReportAction {
+	if (reason === 'privacy_risk') return 'remove';
+	if (reason === 'institution_response') return 'none';
+	return 'redact_review';
 }
 
 /** Decide appeal (staff, assignment-scoped). Final states are terminal. */
@@ -423,6 +462,23 @@ export async function updateAppealStatus(
 			true,
 			true,
 			'VALIDATION_ERROR',
+		);
+	}
+	if (status === 'upheld' && !parsed.data.reportAction) {
+		// No silent removal: upholding used to default to deleting the
+		// report from the public surface without staff choosing it.
+		throw new ApiError(
+			Constants.HTTP_STATUS.BAD_REQUEST,
+			'আপিল গৃহীত হলে নথির কী হবে তা বেছে নিন (reportAction: remove / redact_review / none)।',
+			[
+				{
+					field: 'reportAction',
+					message: 'নথির উপর প্রভাব স্পষ্টভাবে বেছে নিন',
+					options: [...REPORT_ACTIONS],
+				},
+			],
+			true,
+			'REPORT_ACTION_REQUIRED',
 		);
 	}
 	if (parsed.data.reportAction && status !== 'upheld') {
@@ -451,8 +507,8 @@ export async function updateAppealStatus(
 	}
 	appeal.reason = normaliseAppealReason(appeal.reason) ?? 'other';
 
-	const reportAction =
-		parsed.data.reportAction ?? defaultReportAction(appeal.reason, status);
+	const reportAction: ReportAction =
+		status === 'upheld' ? (parsed.data.reportAction as ReportAction) : 'none';
 
 	// Apply the report effect first so a failure cannot leave a
 	// decided appeal whose report was never changed.
@@ -475,12 +531,45 @@ export async function updateAppealStatus(
 	}
 	await appeal.save();
 
+	// The reporter learns the outcome in their token inbox even when
+	// no contact email was given / mail is not configured.
+	if (status === 'upheld' || status === 'rejected') {
+		await Report.updateOne(
+			{ _id: appeal.reportId },
+			{
+				$push: {
+					reporterMessages: {
+						$each: [
+							{
+								from: 'moderator',
+								body: `আপিলের সিদ্ধান্ত: ${status === 'upheld' ? 'গৃহীত হয়েছে' : 'গৃহীত হয়নি'}। ${resolution ?? ''}`.trim(),
+								kind: 'appeal_decision',
+								author: new Types.ObjectId(user.id),
+								at: new Date(),
+							},
+						],
+						$slice: -REPORTER_MESSAGE_MAX,
+					},
+				},
+			},
+		);
+	}
+
 	await writeAuditLog({
 		userId: user.id,
 		action: 'appeal:status_change',
 		targetType: 'appeal',
 		targetId: appeal._id.toString(),
-		details: { status, reportAction, reportEffect },
+		details: {
+			status,
+			reason: appeal.reason,
+			caseId: appeal.caseId,
+			// Explicit staff choice, never a silent default.
+			reportAction,
+			reportActionExplicit: status === 'upheld',
+			reportEffect,
+			resolution,
+		},
 		ipAddress: actor.ipAddress,
 		userAgent: actor.userAgent,
 	});

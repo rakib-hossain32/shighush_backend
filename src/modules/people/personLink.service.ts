@@ -93,7 +93,19 @@ export async function findPersonReports(
 	limit = 20,
 ) {
 	const rows = await matchingReports(person, filter, 500);
-	return rows.slice(0, limit);
+	// accusedName/accusedDesignation are matching inputs only — they
+	// must never leave the API in a report payload (the person's own
+	// registry record is the approved public disclosure).
+	return rows.slice(0, limit).map((row) => {
+		const { accusedName: _accusedName, accusedDesignation: _accusedDesignation, ...rest } =
+			row as typeof row & {
+				accusedName?: string;
+				accusedDesignation?: string;
+			};
+		void _accusedName;
+		void _accusedDesignation;
+		return rest;
+	});
 }
 
 /** Recompute stored counters from published matching reports. */

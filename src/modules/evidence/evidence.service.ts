@@ -16,8 +16,13 @@ import {
 	cloudinarySignedDownloadUrl,
 	deleteEvidenceFile,
 	localEvidencePath,
+	readEvidenceFile,
 	storeEvidenceFile,
 } from '@/modules/evidence/evidenceStorage.service';
+import {
+	isRedactableImage,
+	stripImageMetadata,
+} from '@/modules/evidence/evidenceRedaction';
 
 /**
  * Evidence access model:
@@ -25,7 +30,12 @@ import {
  *   evidence of reports assigned to them or unassigned.
  * - Reporter: the report's secret token in the `X-Report-Token` header
  *   (never a query parameter — those end up in logs/history).
- * There is no public evidence upload/list/download.
+ * There is no public evidence upload/list. The single public download
+ * path serves ONLY the metadata-stripped redacted derivative (created
+ * when a moderator marks evidence redacted_public) of verified
+ * evidence on a published report — never the uploaded original, whose
+ * EXIF/GPS could identify the reporter. If no derivative exists the
+ * public endpoint refuses with an honest state.
  */
 
 /** Staff actor plus the reporter's secret token, when supplied. */
@@ -123,6 +133,10 @@ function serializeEvidence(evidence: IEvidence) {
 		mimeType: evidence.mimeType,
 		verified: evidence.verified,
 		visibility: evidence.visibility ?? 'private',
+		// Whether a metadata-stripped public copy actually exists.
+		// Storage keys/paths of either file are never serialised.
+		hasRedactedCopy: Boolean(evidence.redactedStorageKey),
+		redactedAt: evidence.redactedAt ?? null,
 		verifiedBy: evidence.verifiedBy ? evidence.verifiedBy.toString() : null,
 		verifiedAt: evidence.verifiedAt ?? null,
 		createdAt: evidence.createdAt,
@@ -332,25 +346,69 @@ export async function downloadEvidence(
 		);
 	}
 	const report = await loadReport(evidence.reportId.toString());
-	const isPublicEvidence =
-		evidence.visibility === 'redacted_public' &&
-		evidence.verified === true &&
-		report.status === 'published';
-	if (!isPublicEvidence) assertEvidenceAccess(access, report);
 
-	const extension = path.extname(evidence.filename).replace('.', '') || 'bin';
+	// Authorised staff (Admin / assigned-or-unassigned Moderator) and the
+	// reporter (secret token) keep access to the ORIGINAL file.
+	let canAccessOriginal = false;
+	try {
+		assertEvidenceAccess(access, report);
+		canAccessOriginal = true;
+	} catch {
+		canAccessOriginal = false;
+	}
 
-	if (evidence.storageProvider === 'cloudinary' && evidence.storageKey) {
-		const signedUrl = cloudinarySignedDownloadUrl(evidence.storageKey, {
+	if (!canAccessOriginal) {
+		// Public path: verified + redacted_public + published report, and
+		// ONLY the metadata-stripped derivative. The original is never
+		// served here, even if the flag was set before derivatives existed.
+		const isPublicEvidence =
+			evidence.visibility === 'redacted_public' &&
+			evidence.verified === true &&
+			['published', 'resolved'].includes(report.status);
+		if (!isPublicEvidence) assertEvidenceAccess(access, report);
+		if (!evidence.redactedStorageKey || !evidence.redactedFilename) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.FORBIDDEN,
+				'এই প্রমাণের প্রকাশযোগ্য (মেটাডেটা-মুক্ত) কপি এখনো তৈরি হয়নি, তাই এটি প্রকাশ্যে ডাউনলোড করা যাবে না।',
+				true,
+				true,
+				'REDACTED_COPY_NOT_AVAILABLE',
+			);
+		}
+		return storedDownload({
+			provider: evidence.redactedStorageProvider,
+			storageKey: evidence.redactedStorageKey,
+			filename: evidence.redactedFilename,
+			mimeType: evidence.redactedMimeType || evidence.mimeType,
 			kind: evidence.type,
+		});
+	}
+
+	return storedDownload({
+		provider: evidence.storageProvider,
+		storageKey: evidence.storageKey,
+		filename: evidence.filename,
+		mimeType: evidence.mimeType,
+		kind: evidence.type,
+	});
+}
+
+async function storedDownload(file: {
+	provider?: string;
+	storageKey?: string;
+	filename: string;
+	mimeType: string;
+	kind: IEvidence['type'];
+}): Promise<EvidenceDownload> {
+	const extension = path.extname(file.filename).replace('.', '') || 'bin';
+	if (file.provider === 'cloudinary' && file.storageKey) {
+		const signedUrl = cloudinarySignedDownloadUrl(file.storageKey, {
+			kind: file.kind,
 			extension,
 		});
 		return { kind: 'redirect', url: signedUrl };
 	}
-
-	const filePath = localEvidencePath(
-		evidence.storageKey || evidence.filename,
-	);
+	const filePath = localEvidencePath(file.storageKey || file.filename);
 	try {
 		await fs.access(filePath);
 	} catch {
@@ -365,8 +423,8 @@ export async function downloadEvidence(
 	return {
 		kind: 'file',
 		filePath,
-		mimeType: evidence.mimeType,
-		filename: evidence.filename,
+		mimeType: file.mimeType,
+		filename: file.filename,
 	};
 }
 
@@ -399,6 +457,96 @@ async function loadEvidenceAndReport(id: string) {
 		);
 	}
 	return evidence;
+}
+
+
+/**
+ * Build (or rebuild) the metadata-stripped public derivative from the
+ * original. Throws an honest error — leaving visibility unchanged —
+ * when the file type cannot be stripped (PDF/DOC/audio/video) or the
+ * original cannot be read/stripped, so `redacted_public` can never be
+ * a flag on the untouched original.
+ */
+async function createRedactedDerivative(evidence: IEvidence): Promise<void> {
+	if (!isRedactableImage(evidence.mimeType)) {
+		throw new ApiError(
+			422,
+			'এই ধরনের ফাইলের (PDF/নথি/অডিও/ভিডিও) মেটাডেটা-মুক্ত প্রকাশযোগ্য কপি স্বয়ংক্রিয়ভাবে তৈরি করা যায় না, তাই এটি প্রকাশ্যে দেওয়া যাবে না। ছবি (JPEG/PNG/WebP) হলেই প্রকাশযোগ্য কপি তৈরি হয়।',
+			true,
+			true,
+			'REDACTED_COPY_UNSUPPORTED',
+		);
+	}
+	let original: Buffer;
+	try {
+		original = await readEvidenceFile({
+			provider: evidence.storageProvider,
+			storageKey: evidence.storageKey,
+			filename: evidence.filename,
+			kind: evidence.type,
+		});
+	} catch {
+		throw new ApiError(
+			422,
+			'মূল ফাইলটি পড়া যায়নি, তাই প্রকাশযোগ্য কপি তৈরি হয়নি। প্রমাণটি ব্যক্তিগতই থাকল।',
+			true,
+			true,
+			'REDACTED_COPY_FAILED',
+		);
+	}
+	const stripped = stripImageMetadata(original, evidence.mimeType);
+	if (!stripped) {
+		throw new ApiError(
+			422,
+			'ছবিটির মেটাডেটা (EXIF) নিরাপদে সরানো যায়নি, তাই প্রকাশযোগ্য কপি তৈরি হয়নি। প্রমাণটি ব্যক্তিগতই থাকল।',
+			true,
+			true,
+			'REDACTED_COPY_FAILED',
+		);
+	}
+	const detected = detectFileType(stripped, evidence.mimeType);
+	if (!detected || detected.mimeType !== evidence.mimeType) {
+		throw new ApiError(
+			422,
+			'প্রকাশযোগ্য কপি যাচাই করা যায়নি। প্রমাণটি ব্যক্তিগতই থাকল।',
+			true,
+			true,
+			'REDACTED_COPY_FAILED',
+		);
+	}
+	const previous = evidence.redactedStorageKey
+		? {
+				provider: evidence.redactedStorageProvider,
+				storageKey: evidence.redactedStorageKey,
+				filename: evidence.redactedFilename || evidence.filename,
+			}
+		: undefined;
+	const stored = await storeEvidenceFile(stripped, detected);
+	evidence.redactedStorageProvider = stored.provider;
+	evidence.redactedStorageKey = stored.storageKey;
+	evidence.redactedFilename = stored.filename;
+	evidence.redactedMimeType = detected.mimeType;
+	evidence.redactedFileSize = stripped.length;
+	evidence.redactedAt = new Date();
+	if (previous && previous.storageKey !== stored.storageKey) {
+		await deleteEvidenceFile(previous).catch(() => undefined);
+	}
+}
+
+/** Remove the public derivative when evidence leaves the public state. */
+async function removeRedactedDerivative(evidence: IEvidence): Promise<void> {
+	if (!evidence.redactedStorageKey) return;
+	await deleteEvidenceFile({
+		provider: evidence.redactedStorageProvider,
+		storageKey: evidence.redactedStorageKey,
+		filename: evidence.redactedFilename || evidence.filename,
+	}).catch(() => undefined);
+	evidence.redactedStorageProvider = undefined;
+	evidence.redactedStorageKey = undefined;
+	evidence.redactedFilename = undefined;
+	evidence.redactedMimeType = undefined;
+	evidence.redactedFileSize = undefined;
+	evidence.redactedAt = undefined;
 }
 
 /**
@@ -438,11 +586,22 @@ export async function verifyEvidence(
 			'VALIDATION_ERROR',
 		);
 	}
+	// Marking redacted_public first creates the real metadata-stripped
+	// derivative; if that fails the error propagates and nothing is
+	// marked public. Leaving the public state removes the derivative.
+	const wantsPublic =
+		parsed.data.verified && parsed.data.visibility === 'redacted_public';
+	if (wantsPublic) {
+		await createRedactedDerivative(evidence);
+	}
 	evidence.verified = parsed.data.verified;
 	if (parsed.data.visibility) {
 		evidence.visibility = parsed.data.visibility;
 	}
 	if (!parsed.data.verified) evidence.visibility = 'private';
+	if (evidence.visibility !== 'redacted_public') {
+		await removeRedactedDerivative(evidence);
+	}
 	if (parsed.data.verified) {
 		evidence.verifiedBy = new Types.ObjectId(actor.user!.id);
 		evidence.verifiedAt = new Date();
@@ -488,6 +647,13 @@ export async function deleteEvidence(
 			storageKey: evidence.storageKey,
 			filename: evidence.filename,
 		});
+		if (evidence.redactedStorageKey) {
+			await deleteEvidenceFile({
+				provider: evidence.redactedStorageProvider,
+				storageKey: evidence.redactedStorageKey,
+				filename: evidence.redactedFilename || evidence.filename,
+			});
+		}
 	} catch {
 		throw new ApiError(
 			502,

@@ -200,3 +200,45 @@ export async function deleteEvidenceFile(file: {
 		if (result.result === 'ok') return;
 	}
 }
+
+/**
+ * Read a stored evidence file's bytes (original or derivative). Used to
+ * build the metadata-stripped public derivative; the bytes never leave
+ * the server except through the authorised download endpoint.
+ */
+export async function readEvidenceFile(file: {
+	provider?: string;
+	storageKey?: string;
+	filename: string;
+	kind: DetectedFileType['kind'];
+}): Promise<Buffer> {
+	const provider = file.provider === 'cloudinary' ? 'cloudinary' : 'local';
+	if (provider === 'local') {
+		return fs.readFile(localEvidencePath(file.storageKey || file.filename));
+	}
+	if (!file.storageKey) {
+		throw new ApiError(
+			502,
+			'প্রমাণের ফাইল পড়া যায়নি।',
+			true,
+			true,
+			'EVIDENCE_STORAGE_FAILED',
+		);
+	}
+	const extension = file.filename.split('.').pop() || 'bin';
+	const url = cloudinarySignedDownloadUrl(file.storageKey, {
+		kind: file.kind,
+		extension,
+	});
+	const response = await fetch(url).catch(() => null);
+	if (!response || !response.ok) {
+		throw new ApiError(
+			502,
+			'প্রমাণের ফাইল পড়া যায়নি।',
+			true,
+			true,
+			'EVIDENCE_STORAGE_FAILED',
+		);
+	}
+	return Buffer.from(await response.arrayBuffer());
+}
