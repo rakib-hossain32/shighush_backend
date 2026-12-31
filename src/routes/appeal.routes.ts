@@ -6,11 +6,12 @@ import {
 	updateAppealStatus,
 } from '@/controllers/appeal.controller';
 import { authenticate, authorize } from '@/middlewares/auth.middleware';
+import { publicSubmitRateLimit } from '@/middlewares/rateLimit.middleware';
 
 const router = Router();
 
 // Public routes
-router.post('/', createAppeal);
+router.post('/', publicSubmitRateLimit, createAppeal);
 
 // Protected routes
 router.get(

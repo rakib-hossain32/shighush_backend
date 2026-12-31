@@ -8,13 +8,19 @@ export const Constants = {
 		NOT_FOUND: 404,
 		CONFLICT: 409,
 		INTERNAL_ERROR: 500,
+		SERVICE_UNAVAILABLE: 503,
 	},
 	PAGINATION: {
-		DEFAULT_LIMIT: 10,
+		DEFAULT_LIMIT: 20,
 		MAX_LIMIT: 100,
+		MAX_PAGE: 10000,
 	},
+	/** Staff roles — the only roles that exist in this system. */
 	ROLES: {
-		USER: 'user',
-		ADMIN: 'admin',
+		ADMIN: 'Admin',
+		MODERATOR: 'Moderator',
+	},
+	EVIDENCE: {
+		MAX_PER_REPORT: 20,
 	},
 } as const;

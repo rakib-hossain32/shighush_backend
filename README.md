@@ -7,7 +7,7 @@ Express + TypeScript + MongoDB backend for civic accountability and transparency
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Node.js 18+ and npm
+- Node.js 20+ and pnpm 10 (`packageManager` field)
 - MongoDB (running locally or remote)
 - Git
 
@@ -18,7 +18,7 @@ Express + TypeScript + MongoDB backend for civic accountability and transparency
 cd shighush_backend
 
 # Install dependencies
-npm install
+pnpm install
 
 # Copy environment file
 cp .env.example .env
@@ -30,23 +30,30 @@ cp .env.example .env
 mongod
 
 # Seed database with sample data
-npm run seed
+pnpm seed
 
 # Start development server
-npm run dev
+pnpm dev
 ```
 
 Server will run on **http://localhost:4000**
 
-## 📋 Default Credentials (After Seeding)
+## 📋 First Admin (no default credentials)
 
-### Admin
-- Email: `admin@shighush.com`
-- Password: `admin123456`
+There are **no default credentials**. Create the first Admin from
+environment variables (strong password: 12+ characters with upper/lower
+case, a digit and a symbol):
 
-### Moderator
-- Email: `moderator@shighush.com`
-- Password: `moderator123`
+```bash
+SEED_ADMIN_EMAIL=you@example.com SEED_ADMIN_PASSWORD='<strong-password>' pnpm seed:admin
+```
+
+The sample-data seed (`pnpm seed`) additionally requires
+`SEED_CONFIRM_WIPE=DELETE_ALL_DATA` because it wipes users, institutions
+and reports; in production it also requires `ALLOW_PRODUCTION_SEED=true`.
+Optional moderator: `SEED_MODERATOR_EMAIL` / `SEED_MODERATOR_PASSWORD`.
+Any previously published/default passwords must be rotated — treat them as
+compromised.
 
 ## 🏗️ Architecture
 
@@ -67,27 +74,43 @@ src/
 
 ### JWT-Based Auth
 - Login with email/password → returns JWT token
-- Token expires in 7 days (configurable)
+- Token expires in 1 day by default (`JWT_EXPIRES_IN`). `JWT_SECRET` is required (32+ random characters, identical on the frontend); the server refuses to start without it — there is no fallback secret.
 - Include token in `Authorization: Bearer <token>` header
+- Every authenticated request re-checks the user in MongoDB. Deleted or
+  deactivated users, role changes, logout and password changes therefore
+  invalidate previously issued tokens (`tokenVersion` revocation).
+- `GET /api/v1/auth/me` returns the DB-fresh profile; `POST
+  /api/v1/auth/logout` revokes all issued tokens; `PATCH
+  /api/v1/auth/password` verifies the current password, revokes old tokens
+  and returns a fresh token.
 
 ### Roles & Permissions
 
 | Role | Permissions |
 |------|-------------|
 | **Admin** | All permissions (full access) |
-| **Moderator** | Limited (cannot delete reports, manage users, view audit logs) |
+| **Moderator** | Assigned/unassigned/published report read scope; cannot manage users or view audit logs |
 
-### Permission List
-- `report:read` - View reports
-- `report:review` - Review and update report status
-- `report:remove` - Delete reports (Admin only)
-- `institution:write` - Manage institutions (Admin only)
-- `appeal:handle` - Review appeals
-- `flag:handle` - Review flags
-- `person:write` - Manage people directory (Admin only)
-- `user:read` - View users (Admin only)
-- `user:write` - Create/update users (Admin only)
-- `audit:read` - View audit logs (Admin only)
+### Permission List (capabilities; Moderator gets the first group)
+- Moderator + Admin: `report:review`, `report:redact`, `report:publish`,
+  `flag:handle`, `appeal:handle`, `institution:read`, `person:read`,
+  `stats:read`
+- Admin only: `report:remove`, `institution:write`, `person:write`,
+  `user:read`, `user:write`, `audit:read`, `settings:write`
+
+There is no `report:read` capability. Institution/person **candidates**
+endpoints require `institution:write` / `person:write`, so they are
+Admin-only; institution **mentions** is public and published-only.
+
+Moderator report reads are scoped to reports **assigned to that moderator,
+unassigned reports, and published reports**. Another moderator's unpublished
+report is not returned by list/detail/case endpoints. Internal fields (raw
+narrative, moderator notes, PII findings, consent and assignment details) are
+visible only to an Admin or to the assigned/unassigned moderator; a published
+report read by another moderator is public-shaped. Appeal and flag handling
+uses the same assignment scope. Hidden/redacted people are Admin-only.
+Institution-response `contactEmail` is visible only to an Admin or the
+assigned moderator.
 
 ## 📡 API Endpoints
 
@@ -95,20 +118,30 @@ src/
 
 #### Health Check
 ```
-GET /api/v1/health
+GET /api/v1/health/live   # Liveness only; never touches MongoDB
+GET /api/v1/health/ready  # 200 only when MongoDB answers a ping; otherwise 503
+GET /api/v1/health        # Readiness (same as /health/ready)
 ```
+
+The root `/` response is service information with `status: "ok"`; it does not
+claim database health. Use `/health/live` for process liveness and
+`/health/ready` (or `/health`) for traffic readiness.
 
 #### Reports
 ```
-POST   /api/v1/reports              # Create new report
+POST   /api/v1/reports              # Create report; truthAcknowledged=true and
+                                    # policyAcknowledged=true are mandatory
 GET    /api/v1/reports              # List reports (published only for public)
-GET    /api/v1/reports/:caseId      # Get report by case ID
+GET    /api/v1/reports/:id          # Get report by id or caseId (slug)
+GET    /api/v1/reports/case/:caseId # Get report by case ID
 ```
 
 #### Institutions
 ```
-GET    /api/v1/institutions          # List institutions
-GET    /api/v1/institutions/:slug    # Get institution by slug
+GET    /api/v1/institutions          # List institutions (live published counts)
+GET    /api/v1/institutions/mentions # Public mentions (published reports only)
+GET    /api/v1/institutions/:slug    # Detail + recentReports (published, linked)
+GET    /api/v1/reports/:id/institution-responses  # Institution right-to-reply (public)
 ```
 
 #### People
@@ -119,18 +152,27 @@ GET    /api/v1/people/:slug         # Get person by slug
 
 #### Appeals
 ```
-POST   /api/v1/appeals              # Create appeal
+POST   /api/v1/appeals              # Create appeal (published reports; rate-limited)
 ```
 
 #### Flags
 ```
-POST   /api/v1/flags                # Flag a report
+POST   /api/v1/flags                # Flag a published report (reportSlug or reportId; rate-limited)
 ```
 
-#### Evidence
+#### Case tracking & statistics
 ```
-POST   /api/v1/reports/:reportId/evidence    # Upload evidence
-GET    /api/v1/reports/:reportId/evidence    # List evidence
+GET    /api/v1/reports/track/:caseId  # Header: X-Report-Token: <secret token>
+                                      # (query-param tokens are NOT accepted)
+GET    /api/v1/statistics             # Published aggregates for public/Moderator;
+                                      # ?scope=all and byAccused are Admin-only
+```
+
+#### Evidence (staff JWT, or reporter secret token via X-Report-Token header)
+```
+POST   /api/v1/reports/:reportId/evidence    # Upload evidence (auth required; max 20/report)
+GET    /api/v1/reports/:reportId/evidence    # Paginated evidence list (auth required)
+GET    /api/v1/evidence/:id/download         # Controlled download (auth required)
 ```
 
 ### Protected Endpoints (Auth Required)
@@ -138,16 +180,23 @@ GET    /api/v1/reports/:reportId/evidence    # List evidence
 #### Authentication
 ```
 POST   /api/v1/auth/login           # Login
+GET    /api/v1/auth/me              # DB-fresh current staff profile
+POST   /api/v1/auth/logout          # Revoke all tokens for this user
+PATCH  /api/v1/auth/password        # Change password; returns a fresh token
 ```
 
 #### Reports (Admin/Moderator)
 ```
-PATCH  /api/v1/reports/:id/status   # Update report status
-PATCH  /api/v1/reports/:id/redact   # Redact PII from report
+PATCH  /api/v1/reports/:id/status   # Moderation decision (may also link institutionId/institutionSlug)
+POST   /api/v1/reports/:id/assign   # Assign moderator (Admin)
+PATCH  /api/v1/reports/:id/redact   # Redact PII (assigned Moderator/Admin; safe response)
+POST   /api/v1/reports/:id/institution-responses  # Record institution reply (assigned scope)
+PATCH  /api/v1/institution-responses/:id          # Hide/publish/verify a reply (appeal:handle)
 ```
 
 #### Institutions (Admin Only)
 ```
+GET    /api/v1/institutions/candidates  # Unmatched institution names (Admin only)
 POST   /api/v1/institutions          # Create institution
 PATCH  /api/v1/institutions/:id      # Update institution
 DELETE /api/v1/institutions/:id      # Delete institution
@@ -155,20 +204,21 @@ DELETE /api/v1/institutions/:id      # Delete institution
 
 #### Appeals (Admin/Moderator)
 ```
-GET    /api/v1/appeals               # List all appeals
-GET    /api/v1/appeals/:id           # Get appeal details
-PATCH  /api/v1/appeals/:id/status    # Update appeal status
+GET    /api/v1/appeals               # List appeals (Moderator: assignment scope)
+GET    /api/v1/appeals/:id           # Get appeal details (same scope)
+PATCH  /api/v1/appeals/:id/status    # Decide appeal; final states cannot change
 ```
 
 #### Flags (Admin/Moderator)
 ```
-GET    /api/v1/flags                 # List all flags
-GET    /api/v1/flags/:id             # Get flag details
-PATCH  /api/v1/flags/:id/status      # Update flag status
+GET    /api/v1/flags                 # List flags (Moderator: assignment scope)
+GET    /api/v1/flags/:id             # Get flag details (same scope)
+PATCH  /api/v1/flags/:id/status      # Decide flag; final states cannot change
 ```
 
 #### People (Admin Only)
 ```
+GET    /api/v1/people/candidates     # Unmatched accused names (Admin only)
 POST   /api/v1/people                # Create person
 PATCH  /api/v1/people/:id/visibility # Update visibility
 ```
@@ -181,10 +231,11 @@ DELETE /api/v1/evidence/:id          # Delete evidence (Admin only)
 
 #### Admin Dashboard
 ```
-GET    /api/v1/admin/stats           # Dashboard statistics
+GET    /api/v1/admin/stats           # Dashboard statistics (stats:read; scoped for Moderator)
 GET    /api/v1/admin/users           # List users (Admin only)
 POST   /api/v1/admin/users           # Create user (Admin only)
-PATCH  /api/v1/admin/users/:id/role  # Update user role (Admin only)
+PATCH  /api/v1/admin/users/:id/role  # Update role; revokes old tokens (Admin only)
+PATCH  /api/v1/admin/users/:id/active # Activate/deactivate; revokes tokens (Admin only)
 GET    /api/v1/admin/audit-logs      # View audit logs (Admin only)
 ```
 
@@ -192,38 +243,84 @@ GET    /api/v1/admin/audit-logs      # View audit logs (Admin only)
 
 ### Report
 - `caseId`: Unique Bengali ID (শি-০০০১)
-- `category`: ঘুষ, দুর্নীতি, অবহেলা, etc.
-- `status`: received, under_review, published, rejected
-- `verificationLevel`: pending, verified, unverifiable
-- `piiFindings`: Auto-detected PII (phone, email, NID)
+- `category`: bribery, extortion, service_denial, harassment, abuse_of_power,
+  procurement_irregularity, fraud, other
+- `status`: received, submitted, needs_info, under_review, awaiting_redaction,
+  published, rejected, archived, removed, resolved
+- `verificationLevel`: unverified, evidence_attached, corroborated, official_record
+- `institutionId`: registry link, resolved at submit (id → slug → exact unique
+  name) or by staff at decision time; `statusHistory` records real status
+  events and drives the public/track timeline
+- `piiFindings`: Auto-detected PII labels (phone, email, NID)
+- `consent`: mandatory submission acknowledgements
+  (`truthAcknowledged`, `policyAcknowledged`, optional `policyVersion`,
+  server-set `acknowledgedAt`); internal only, never returned publicly.
+  **Frontend clients must send both acknowledgement fields as literal
+  `true`, otherwise report submission returns HTTP 400.**
+- Moderation state machine: active statuses (`received`, `submitted`,
+  `needs_info`, `under_review`, `awaiting_redaction`) can move to
+  `under_review`, `needs_info`, `awaiting_redaction`, `published`,
+  `rejected` or `archived`; `published` can move only by Admin decision to
+  `resolved`, `archived` or `removed`; terminal statuses do not transition.
+  Decisions include `request_info`, `await_redaction`, `archive` and
+  `resolve`. `evidence_attached` requires evidence and `official_record`
+  requires verified evidence.
 
 ### Institution
 - `slug`: URL-friendly identifier
 - `nameBn`: Name in Bengali
 - `category`: Type of institution
-- `reportCount`: Number of linked reports
+- `reportCount` / `verifiedReportCount`: published linked reports (aggregated
+  live on read; stored counters recomputed on change and by the backfill)
 
 ### Appeal
-- `reportId`: Reference to report
-- `reason`: incorrect_info, privacy_violation, etc.
-- `status`: received, in_review, resolved, rejected
+- `reportId` + `caseId`: the published report being appealed
+- `reason` (canonical): incorrect_info, privacy_risk, institution_response, other
+- `status` (canonical): received, in_review, upheld, rejected
+- `contactEmail`: optional, stored for the decision notification (staff surface)
+- Only one active appeal (`received` or `in_review`) may exist per report;
+  the partial unique index enforces this at the database level. Final
+  `upheld`/`rejected` appeals cannot transition again.
+- An **upheld** appeal changes the report: default `reportAction` is `remove`
+  (privacy/incorrect/other) or `none` (institution_response); staff may pass
+  `reportAction: remove | redact_review | none` explicitly
 
 ### Flag
-- `reportId`: Reference to report
-- `reason`: pii_present, false_info, spam, etc.
-- `status`: open, reviewed, actioned, dismissed
+- `reportId` + `caseId`: the published report being flagged
+- `reason` (canonical): privacy_leak, misinformation, threat, harassment,
+  copyright, other
+- `status` (canonical): open, reviewed, actioned, dismissed
+- An **actioned** flag changes the report: default `reportAction` is `remove`
+  for privacy_leak, `redact_review` otherwise; staff may override explicitly.
+  Final `actioned`/`dismissed` flags cannot transition again.
+
+### InstitutionResponse
+- Right-to-reply recorded by staff on a published report within their
+  assignment scope; public shape `{id, institutionId, body, respondedAt,
+  verified}`. `contactEmail` is visible only to an Admin or the assigned
+  moderator. Bodies containing high-severity PII and future `respondedAt`
+  values (beyond a small clock-skew allowance) are rejected. Shown in report
+  detail `responses[]` and track view.
+
+### NotificationLog
+- Every mail attempt: sent / failed / not_configured / skipped_no_recipient.
+  No provider configured = honest `not_configured`, never fake success.
 
 ### Person
 - `slug`: URL identifier
 - `name`: Person name
-- `nameVisibility`: hidden, published, redacted
-- `reportCount`: Number of mentions
+- `nameVisibility`: hidden, published, redacted (hidden/redacted: Admin only)
+- `reportCount` / `verifiedCount`: published matching reports / published
+  verified matching reports; name matching normalises whitespace,
+  punctuation, zero-width characters and common Bengali honorifics
 
 ### Evidence
 - `reportId`: Reference to report
 - `type`: document, image, audio, video
-- `verified`: Boolean verification status
+- `verified`: Boolean verification status; setting it to `false` clears
+  `verifiedBy` and `verifiedAt`
 - `url`: File storage URL
+- Maximum 20 evidence files per report; evidence lists are paginated
 
 ### AuditLog
 - `userId`: Who performed action
@@ -236,56 +333,66 @@ GET    /api/v1/admin/audit-logs      # View audit logs (Admin only)
 ### Available Scripts
 
 ```bash
-npm run dev       # Start development server with hot reload
-npm run build     # Build for production
-npm run start     # Start production server
-npm run lint      # Run ESLint
-npm run format    # Format code with Prettier
-npm run seed      # Seed database with sample data
-npm run clean     # Clean build directory
+pnpm dev                  # Start development server with hot reload
+pnpm build                # Build src/ for production
+pnpm vercel-build         # Same production build used by Vercel
+pnpm start                # Start production server
+pnpm typecheck            # tsc --noEmit (src, api, tests, Vitest config)
+pnpm lint                 # ESLint (src, api, tests, Vitest config)
+pnpm lint:fix             # ESLint with --fix
+pnpm test                 # Vitest integration tests (in-memory MongoDB)
+pnpm test:watch           # Vitest watch mode
+pnpm format               # Format code with Prettier
+pnpm seed                 # Seed database with sample data
+pnpm seed:admin           # Create first Admin from SEED_ADMIN_* env
+pnpm backfill:phase2      # Dry-run: institution links, counters, history, enums
+pnpm backfill:phase2 --apply  # Apply the backfill
+pnpm migrate:secret-tokens    # Hash legacy plaintext secret tokens
+pnpm migrate:phase3       # Phase 3 indexes/backfills (see Deployment)
+pnpm clean                # Clean build directory
 ```
 
 ### Environment Variables
 
-```env
-# Server
-PORT=4000
-NODE_ENV=development
-FRONTEND_URL=http://localhost:3000
+See `.env.example` for the complete, commented list (placeholders only).
+Required: `MONGODB_URI`, `JWT_SECRET` (32+ chars, identical on the frontend).
+Production also needs `CLIENT_URL`, `CLOUDINARY_URL` (evidence),
+`TRUST_PROXY=1` behind Vercel/a proxy. Optional: MongoDB pool/timeout tuning
+(`MONGODB_MAX_POOL_SIZE`, `MONGODB_SERVER_SELECTION_TIMEOUT_MS`,
+`MONGODB_CONNECT_TIMEOUT_MS`, `MONGODB_SOCKET_TIMEOUT_MS`), mail
+(`RESEND_API_KEY` **or**
+`SMTP_HOST/SMTP_PORT/SMTP_SECURE/SMTP_USER/SMTP_PASS`, plus `FROM_EMAIL`,
+`ADMIN_EMAIL`), `TRUSTED_PROXY_SECRET` (below), `JWT_EXPIRES_IN` (default
+`1d`), seed variables. `RATE_LIMIT_DISABLED=true` is for tests/local
+automation only and is ignored in production.
 
-# Database
-MONGODB_URI=mongodb://127.0.0.1:27017/shighush
-
-# JWT
-JWT_SECRET=your_secret_key_min_32_chars
-JWT_EXPIRES_IN=7d
-
-# Email (Optional - Resend)
-RESEND_API_KEY=re_xxxxx
-FROM_EMAIL=noreply@shighush.com
-ADMIN_EMAIL=admin@shighush.com
-```
-
-### Adding New Dependencies
-
-```bash
-# For multer (file upload)
-npm install multer @types/multer
-
-# For Resend (email service)
-npm install resend
-```
 
 ## 🔒 Security Features
 
 - **Helmet.js**: Security headers
-- **Rate Limiting**: Prevents abuse (100 req/15min)
+- **Rate Limiting**: global 1000/15min per visitor bucket; login 20/15min
+  (IP+email, successes skipped); appeal/flag submit 10/hour; track 60/15min;
+  evidence upload 60/hour. Because the frontend calls this API server-side,
+  the frontend **server** should forward the real visitor IP with headers
+  `X-Shighush-Proxy-Secret: <TRUSTED_PROXY_SECRET>` and
+  `X-Shighush-Client-IP: <visitor IP>`. The forwarded IP is honoured only
+  when the secret matches (timing-safe) and the IP is valid; without the
+  secret configured the headers are ignored, so buckets cannot be spoofed
+  or evaded by direct callers. Keep the secret server-side only.
 - **CORS**: Cross-origin protection
-- **JWT**: Secure authentication
+- **JWT**: Secure authentication with DB-fresh user/role/active checks and
+  `tokenVersion` revocation on logout, password/role change and deactivation
 - **bcrypt**: Password hashing
-- **Zod**: Input validation
+- **Zod**: Input validation, including mandatory report consent
+- **Bounded queries**: list filters are whitelisted, object-style query
+  injection is ignored, regex search is escaped and pagination is capped
+- **Request IDs**: safe caller `X-Request-Id` values are preserved (otherwise
+  a UUID is generated), returned in the response header and error envelope,
+  and included in access logs without logging query strings or headers
 - **PII Detection**: Auto-detects personal info
 - **Audit Logging**: Tracks all admin actions
+- **No public staff endpoints**: user management requires an Admin JWT
+- **Evidence access control**: staff JWT or reporter `X-Report-Token`; files are never served from a public static path (Cloudinary `CLOUDINARY_URL` in production, local disk in development only)
 
 ## 📝 PII Detection
 
@@ -297,14 +404,29 @@ Automatically detects and flags:
 
 ## 🧪 Testing
 
+Automated integration tests use Vitest, Supertest and an in-memory MongoDB:
+
 ```bash
-# Test health check
-curl http://localhost:4000/api/v1/health
+pnpm typecheck
+pnpm lint
+pnpm test
+pnpm build
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the same checks on pushes
+and pull requests to `master`, using a frozen pnpm install.
+
+Manual smoke checks:
+
+```bash
+# Liveness (does not touch MongoDB) and readiness (MongoDB ping)
+curl http://localhost:4000/api/v1/health/live
+curl http://localhost:4000/api/v1/health/ready
 
 # Test login
 curl -X POST http://localhost:4000/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@shighush.com","password":"admin123456"}'
+  -d '{"email":"<SEED_ADMIN_EMAIL>","password":"<SEED_ADMIN_PASSWORD>"}'
 
 # Test authenticated endpoint
 curl http://localhost:4000/api/v1/admin/stats \
@@ -316,16 +438,27 @@ curl http://localhost:4000/api/v1/admin/stats \
 ### Build for Production
 
 ```bash
-npm run build
-npm start
+pnpm build
+pnpm start
 ```
 
 ### Environment Variables (Production)
 - Set `NODE_ENV=production`
 - Use strong `JWT_SECRET`
 - Use production MongoDB URI
-- Configure `FRONTEND_URL` for CORS
-- Add `RESEND_API_KEY` for emails
+- Configure `CLIENT_URL` (CORS allowlist) and `FRONTEND_URL`
+- Add `RESEND_API_KEY` or `SMTP_*` for emails, `ADMIN_EMAIL` for staff alerts
+- Set `TRUSTED_PROXY_SECRET` (same value on the frontend server) for per-visitor rate limits
+- Optionally tune `MONGODB_MAX_POOL_SIZE` and the `MONGODB_*_TIMEOUT_MS`
+  variables for the deployment's MongoDB topology
+- Run `pnpm backfill:phase2 --apply` once after deploying Phase 2
+- Run `pnpm migrate:phase3` once against each existing database before or
+  during the Phase 3 deployment. It drops the old appeal partial-unique
+  index, syncs Phase 3 indexes, backfills user `isActive`/`tokenVersion`
+  defaults, sets the case-ID counter from existing reports and recomputes
+  person counters. It does not fabricate consent for legacy reports.
+- Verify `/api/v1/health/live` returns 200 and `/api/v1/health/ready`
+  returns 200 only when MongoDB is reachable (503 when it is not)
 
 ### Recommended Hosting
 - **Backend**: Railway, Render, DigitalOcean, AWS
@@ -346,10 +479,35 @@ npm start
 ```json
 {
   "success": false,
-  "message": "Error message",
-  "errors": [ ... ]  // Optional validation errors
+  "message": "বাংলা বার্তা",
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "বাংলা বার্তা",
+    "details": [{ "field": "email", "message": "..." }]
+  }
 }
 ```
+List endpoints use `{ "success": true, "data": [...], "meta": { "page": 1, "limit": 20, "total": 0, "totalPages": 0 } }`.
+Errors also include `requestId`, matching the `X-Request-Id` response header.
+Delete/logout-style successes use `{ "success": true, "data": null,
+"message": "..." }`.
+
+## 🔑 Secret token migration
+
+Reporter secret tokens are now stored only as SHA-256 hashes
+(`secretTokenHash`); the plaintext is shown once at submission and sent
+back via the `X-Report-Token` header. Reports created before this change
+stored the plaintext in `secretToken`. Migrate once (hashing the stored
+plaintext keeps reporters' existing tokens working. Run the bundled
+one-time migration (safe to re-run):
+
+```bash
+pnpm migrate:secret-tokens
+```
+
+Until migrated, those older reports cannot be tracked or have evidence
+accessed with their token. Also rotate `JWT_SECRET` and any previously
+used default staff passwords if they were ever deployed.
 
 ## 🤝 Contributing
 
@@ -361,7 +519,7 @@ npm start
 
 ## 📄 License
 
-MIT License - Built for civic transparency in Bangladesh 🇧🇩
+ISC (see package.json) - Built for civic transparency in Bangladesh 🇧🇩
 
 ---
 

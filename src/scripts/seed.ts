@@ -2,15 +2,36 @@ import mongoose from 'mongoose';
 import dotenv from 'dotenv';
 import path from 'path';
 import { randomBytes } from 'crypto';
+import { createHash } from 'crypto';
+import {
+	assertSeedEnvironmentAllowed,
+	assertWipeConfirmed,
+	readSeedAccount,
+	requireSeedAdmin,
+} from './seedGuard';
 import User from '../models/user.model';
 import Institution from '../models/institution.model';
 import Report from '../models/report.model';
+import Counter from '../models/counter.model';
+import Person from '../models/person.model';
+import Appeal from '../models/appeal.model';
+import Flag from '../models/flag.model';
+import Evidence from '../models/evidence.model';
+import InstitutionResponse from '../models/institutionResponse.model';
+import { generateCaseId } from '../utils/caseId';
 
 // Load environment variables
 dotenv.config({ path: path.join(__dirname, '../../.env') });
 
 const seedData = async () => {
 	try {
+		// Safety guards: no production seeding and no data wipe without
+		// explicit environment confirmation; no default credentials.
+		assertSeedEnvironmentAllowed();
+		assertWipeConfirmed();
+		const adminAccount = requireSeedAdmin();
+		const moderatorAccount = readSeedAccount('MODERATOR', 'Moderator');
+
 		// Connect to MongoDB
 		const mongoUri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/shighush';
 		await mongoose.connect(mongoUri);
@@ -18,29 +39,47 @@ const seedData = async () => {
 
 		// Clear existing data
 		console.log('🗑️  Clearing existing data...');
-		await User.deleteMany({});
-		await Institution.deleteMany({});
-		await Report.deleteMany({});
+		await Promise.all([
+			User.deleteMany({}),
+			Institution.deleteMany({}),
+			Report.deleteMany({}),
+			Person.deleteMany({}),
+			Appeal.deleteMany({}),
+			Flag.deleteMany({}),
+			Evidence.deleteMany({}),
+			InstitutionResponse.deleteMany({}),
+			Counter.deleteMany({}),
+		]);
 
-		// Create Admin user
+		// Create Admin user from SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD
 		console.log('👤 Creating admin user...');
 		const admin = await User.create({
-			name: 'রাকিব হোসেন',
-			email: 'admin@shighush.org',
-			password: 'Admin@123', // Will be hashed by pre-save hook
+			name: adminAccount.name,
+			email: adminAccount.email,
+			password: adminAccount.password,
 			role: 'Admin',
 		});
 		console.log(`✅ Admin created: ${admin.email}`);
 
-		// Create Moderator user
-		console.log('👤 Creating moderator user...');
-		const moderator = await User.create({
-			name: 'সাকিব আহমেদ',
-			email: 'moderator@shighush.org',
-			password: 'Moderator@123', // Will be hashed by pre-save hook
-			role: 'Moderator',
-		});
-		console.log(`✅ Moderator created: ${moderator.email}`);
+		// Create Moderator user only when SEED_MODERATOR_* are set.
+		// Sample reports are assigned to the moderator when present,
+		// otherwise to the admin.
+		let assigneeId = admin._id;
+		if (moderatorAccount) {
+			console.log('👤 Creating moderator user...');
+			const moderator = await User.create({
+				name: moderatorAccount.name,
+				email: moderatorAccount.email,
+				password: moderatorAccount.password,
+				role: 'Moderator',
+			});
+			assigneeId = moderator._id;
+			console.log(`✅ Moderator created: ${moderator.email}`);
+		} else {
+			console.log(
+				'ℹ️  SEED_MODERATOR_EMAIL/PASSWORD not set — moderator not created.',
+			);
+		}
 
 		// Create Institutions
 		console.log('🏢 Creating institutions...');
@@ -132,8 +171,10 @@ const seedData = async () => {
 		const reports = await Report.insertMany([
 			// Report 1: Published with verification
 			{
-				caseId: 'SHI-0001',
-				secretToken: randomBytes(32).toString('hex'),
+				caseId: generateCaseId(1),
+				secretTokenHash: createHash('sha256')
+					.update(randomBytes(32).toString('hex'))
+					.digest('hex'),
 				title: 'ট্রেড লাইসেন্স নবায়নে অতিরিক্ত ফি দাবির অভিযোগ',
 				summary: 'উপজেলা পরিষদে ট্রেড লাইসেন্স নবায়নের জন্য নির্ধারিত ফি ৫০০ টাকার বদলে ২০০০ টাকা দাবি করা হয়েছে।',
 				category: 'bribery',
@@ -152,15 +193,17 @@ const seedData = async () => {
 				status: 'published',
 				verificationLevel: 'evidence_attached',
 				publishedAt: sevenDaysAgo,
-				reviewedBy: moderator._id,
+				reviewedBy: assigneeId,
 				piiFindings: [],
 				enableAnonymousInbox: true,
 			},
 
 			// Report 2: Under review with PII findings
 			{
-				caseId: 'SHI-0002',
-				secretToken: randomBytes(32).toString('hex'),
+				caseId: generateCaseId(2),
+				secretTokenHash: createHash('sha256')
+					.update(randomBytes(32).toString('hex'))
+					.digest('hex'),
 				title: 'জরুরি বিভাগে চিকিৎসাসেবা পেতে অনাকাঙ্ক্ষিত বিলম্ব',
 				summary: 'জরুরি বিভাগে রোগী নিয়ে যাওয়ার পর ৩ ঘণ্টা অপেক্ষা করতে হয়। কোনো জরুরি সেবা প্রদান করা হয়নি।',
 				category: 'service_denial',
@@ -168,21 +211,23 @@ const seedData = async () => {
 				institutionName: institutions[1].nameBn,
 				area: 'shibchar-sadar',
 				officeName: 'শিবচর স্বাস্থ্য কমপ্লেক্স',
-				narrative: 'জরুরি বিভাগে রোগী নিয়ে গেলেও ডাক্তার দেখতে ৩ঘন্টা অপেক্ষা করতে হয়েছে। রোগীর নাম মোঃ রহিম উদ্দিন, NID: 1234567890123। তার মোবাইল নাম্বার 01712345678।',
+				narrative: 'জরুরি বিভাগে রোগী নিয়ে গেলেও ডাক্তার দেখতে ৩ ঘণ্টা অপেক্ষা করতে হয়েছে। (নমুনা তথ্য: রোগীর ব্যক্তিগত তথ্য এখানে রিডাক্ট করা অবস্থায় দেখানো হয়েছে।)',
 				incidentDate: fiveDaysAgo,
 				incidentDatePrecision: 'exact',
 				accusedDesignation: 'চিকিৎসক',
 				status: 'under_review',
 				verificationLevel: 'unverified',
-				reviewedBy: moderator._id,
-				piiFindings: ['MOBILE_NUMBER', 'NID', 'PERSON_NAME'],
+				reviewedBy: assigneeId,
+				piiFindings: ['মোবাইল নম্বর', 'জাতীয় পরিচয়পত্র (NID) নম্বর'],
 				enableAnonymousInbox: false,
 			},
 
 			// Report 3: Received (pending review) with PII
 			{
-				caseId: 'SHI-0003',
-				secretToken: randomBytes(32).toString('hex'),
+				caseId: generateCaseId(3),
+				secretTokenHash: createHash('sha256')
+					.update(randomBytes(32).toString('hex'))
+					.digest('hex'),
 				title: 'জমির দলিল সংশোধনে সার্ভেয়ারের অনৈতিক অর্থ দাবি',
 				summary: 'সহকারী কমিশনার (ভূমি) অফিসে দলিল সংশোধনের জন্য অতিরিক্ত ৫,০০০ টাকা দাবি করা হয়।',
 				category: 'extortion',
@@ -190,7 +235,7 @@ const seedData = async () => {
 				institutionName: institutions[2].nameBn,
 				area: 'shibchar-sadar',
 				officeName: 'সহকারী কমিশনার (ভূমি) অফিস',
-				narrative: 'জমির দলিল সংশোধনের জন্য স্বাভাবিক ফি ছাড়াও অতিরিক্ত ৫০০০ টাকা চাওয়া হয়েছে। আমার নাম শাহিদুল ইসলাম, ফোন: 01812345678। দলিল নম্বর BS-4567।',
+				narrative: 'জমির দলিল সংশোধনের জন্য স্বাভাবিক ফি ছাড়াও অতিরিক্ত ৫০০০ টাকা চাওয়া হয়েছে। (নমুনা তথ্য: আবেদনকারীর ব্যক্তিগত তথ্য রিডাক্ট করা।)',
 				incidentDate: threeDaysAgo,
 				incidentDatePrecision: 'approximate',
 				moneyAmount: 5000,
@@ -199,14 +244,16 @@ const seedData = async () => {
 				serviceName: 'দলিল সংশোধন',
 				status: 'received',
 				verificationLevel: 'unverified',
-				piiFindings: ['MOBILE_NUMBER', 'PERSON_NAME'],
+				piiFindings: ['মোবাইল নম্বর'],
 				enableAnonymousInbox: true,
 			},
 
 			// Report 4: Published - harassment case
 			{
-				caseId: 'SHI-0004',
-				secretToken: randomBytes(32).toString('hex'),
+				caseId: generateCaseId(4),
+				secretTokenHash: createHash('sha256')
+					.update(randomBytes(32).toString('hex'))
+					.digest('hex'),
 				title: 'সাধারণ ডায়েরি (জিডি) করতে গিয়ে অসৌজন্যমূলক আচরণের শিকার',
 				summary: 'থানায় সাধারণ ডায়েরি করতে গেলে দায়িত্বপ্রাপ্ত কর্মকর্তা অসহযোগিতা ও দুর্ব্যবহার করেন।',
 				category: 'harassment',
@@ -229,8 +276,10 @@ const seedData = async () => {
 
 			// Report 5: Awaiting redaction with multiple PII
 			{
-				caseId: 'SHI-0005',
-				secretToken: randomBytes(32).toString('hex'),
+				caseId: generateCaseId(5),
+				secretTokenHash: createHash('sha256')
+					.update(randomBytes(32).toString('hex'))
+					.digest('hex'),
 				title: 'পৌরসভায় ট্রেড লাইসেন্স প্রদানে কর্মকর্তার ঘুষ দাবি',
 				summary: 'পৌরসভার ট্রেড লাইসেন্স ইস্যুর জন্য আবেদনকারীর নিকট ১০,০০০ টাকা ঘুষ দাবি করা হয়েছে।',
 				category: 'abuse_of_power',
@@ -238,25 +287,27 @@ const seedData = async () => {
 				institutionName: institutions[4].nameBn,
 				area: 'shibchar-sadar',
 				officeName: 'শিবচর পৌরসভা',
-				narrative: 'ট্রেড লাইসেন্সের জন্য আবেদন করেছিলাম। পৌর কর্মকর্তা করিম সাহেব (মোবাইল: 01912345678, NID: 9876543210987) আমার কাছে ১০,০০০ টাকা চেয়েছেন। তিনি বলেছেন না দিলে লাইসেন্স হবে না। আমার email: test@example.com।',
+				narrative: 'ট্রেড লাইসেন্সের জন্য আবেদন করেছিলাম। পৌর কর্মকর্তা আমার কাছে ১০,০০০ টাকা চেয়েছেন। তিনি বলেছেন না দিলে লাইসেন্স হবে না। (নমুনা তথ্য: ব্যক্তিগত তথ্য রিডাক্ট করা।)',
 				incidentDate: threeDaysAgo,
 				incidentDatePrecision: 'exact',
 				moneyAmount: 10000,
 				moneyType: 'requested',
-				accusedName: 'করিম সাহেব',
+				accusedName: 'নমুনা কর্মকর্তা',
 				accusedDesignation: 'পৌর কর্মকর্তা',
 				serviceName: 'ট্রেড লাইসেন্স',
 				status: 'awaiting_redaction',
 				verificationLevel: 'unverified',
-				reviewedBy: moderator._id,
-				piiFindings: ['MOBILE_NUMBER', 'NID', 'PERSON_NAME', 'EMAIL'],
+				reviewedBy: assigneeId,
+				piiFindings: ['মোবাইল নম্বর', 'জাতীয় পরিচয়পত্র (NID) নম্বর', 'ইমেইল ঠিকানা'],
 				enableAnonymousInbox: true,
 			},
 
 			// Report 6: Under review - simple case
 			{
-				caseId: 'SHI-0006',
-				secretToken: randomBytes(32).toString('hex'),
+				caseId: generateCaseId(6),
+				secretTokenHash: createHash('sha256')
+					.update(randomBytes(32).toString('hex'))
+					.digest('hex'),
 				title: 'ভিজিডি কার্ড তালিকাভুক্তিতে অনিয়ম ও অর্থ দাবি',
 				summary: 'ইউনিয়ন পরিষদে দুস্থদের জন্য নির্ধারিত ভিজিডি কার্ডের জন্য ৩,০০০ টাকা দাবি করা হয়েছে।',
 				category: 'fraud',
@@ -273,15 +324,17 @@ const seedData = async () => {
 				serviceName: 'ভিজিডি কার্ড',
 				status: 'under_review',
 				verificationLevel: 'unverified',
-				reviewedBy: moderator._id,
+				reviewedBy: assigneeId,
 				piiFindings: [],
 				enableAnonymousInbox: true,
 			},
 
 			// Report 7: Received with PII
 			{
-				caseId: 'SHI-0007',
-				secretToken: randomBytes(32).toString('hex'),
+				caseId: generateCaseId(7),
+				secretTokenHash: createHash('sha256')
+					.update(randomBytes(32).toString('hex'))
+					.digest('hex'),
 				title: 'রাস্তা নির্মাণ টেন্ডারে অনিয়ম ও অস্বচ্ছতার অভিযোগ',
 				summary: 'উপজেলা পরিষদের রাস্তা সংস্কারের টেন্ডারে সর্বনিম্ন দরদাতা হওয়া সত্ত্বেও কাজ না দেওয়ার অভিযোগ।',
 				category: 'procurement_irregularity',
@@ -289,20 +342,22 @@ const seedData = async () => {
 				institutionName: institutions[0].nameBn,
 				area: 'shibchar-sadar',
 				officeName: 'শিবচর উপজেলা পরিষদ',
-				narrative: 'রাস্তা নির্মাণের টেন্ডারে অনিয়ম হয়েছে। ঠিকাদার মনির হোসেন (NID: 1122334455667) কম মূল্য দিয়েও টেন্ডার পাননি। তার যোগাযোগ: 01611223344।',
+				narrative: 'রাস্তা নির্মাণের টেন্ডারে অনিয়ম হয়েছে। সর্বনিম্ন দরদাতা ঠিকাদার কাজ পাননি। (নমুনা তথ্য: ব্যক্তিগত তথ্য রিডাক্ট করা।)',
 				incidentDate: now,
 				incidentDatePrecision: 'exact',
 				serviceName: 'রাস্তা নির্মাণ টেন্ডার',
 				status: 'received',
 				verificationLevel: 'unverified',
-				piiFindings: ['PERSON_NAME', 'NID', 'MOBILE_NUMBER'],
+				piiFindings: ['জাতীয় পরিচয়পত্র (NID) নম্বর', 'মোবাইল নম্বর'],
 				enableAnonymousInbox: false,
 			},
 
 			// Report 8: Published - old case
 			{
-				caseId: 'SHI-0008',
-				secretToken: randomBytes(32).toString('hex'),
+				caseId: generateCaseId(8),
+				secretTokenHash: createHash('sha256')
+					.update(randomBytes(32).toString('hex'))
+					.digest('hex'),
 				title: 'হাসপাতালে সরকারি ঔষধ প্রদানে অর্থ আদায়ের অভিযোগ',
 				summary: 'উপজেলা স্বাস্থ্য কমপ্লেক্সে বিনামূল্যে সরবরাহের ঔষধ দেওয়ার জন্য নার্স টাকা নিয়েছেন।',
 				category: 'bribery',
@@ -325,15 +380,62 @@ const seedData = async () => {
 				enableAnonymousInbox: false,
 			},
 		]);
+		// Consent record, assignment and status history for sample reports,
+		// matching what the real submission/moderation flow records.
+		await Report.updateMany(
+			{},
+			{
+				$set: {
+					consent: {
+						truthAcknowledged: true,
+						policyAcknowledged: true,
+						acknowledgedAt: now,
+					},
+					assignedTo: assigneeId,
+				},
+			},
+		);
+		for (const report of reports) {
+			await Report.updateOne(
+				{ _id: report._id },
+				{
+					$set: {
+						statusHistory: [
+							{
+								status: 'received',
+								note: 'অভিযোগ নথিভুক্ত হয়েছে',
+								source: 'seed',
+								at: report.incidentDate,
+							},
+							...(report.status !== 'received'
+								? [
+										{
+											status: report.status,
+											source: 'seed',
+											at: report.publishedAt ?? now,
+										},
+									]
+								: []),
+						],
+					},
+				},
+			);
+		}
+		// Case-ID counter continues after the seeded শি-০০০৮.
+		await Counter.create({ key: 'case_id', seq: reports.length });
 		console.log(`✅ Created ${reports.length} sample reports`);
 
 		// Update institution report counts
 		console.log('📊 Updating institution metrics...');
 		for (const institution of institutions) {
-			const count = await Report.countDocuments({ institutionId: institution._id });
+			const count = await Report.countDocuments({
+				institutionId: institution._id,
+				status: 'published',
+			});
 			const verifiedCount = await Report.countDocuments({
 				institutionId: institution._id,
-				verificationLevel: { $in: ['evidence_attached', 'corroborated', 'official_record'] }
+				status: 'published',
+				verificationLevel: { $ne: 'unverified' },
 			});
 			institution.reportCount = count;
 			institution.verifiedReportCount = verifiedCount;
@@ -342,17 +444,7 @@ const seedData = async () => {
 		console.log('✅ Institution metrics updated');
 
 		console.log('\n✅ Seed completed successfully!');
-		console.log('\n📋 Login Credentials:');
-		console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-		console.log('👤 Admin:');
-		console.log('   Email: admin@shighush.org');
-		console.log('   Password: Admin@123');
-		console.log('   Role: Admin');
-		console.log('\n👤 Moderator:');
-		console.log('   Email: moderator@shighush.org');
-		console.log('   Password: Moderator@123');
-		console.log('   Role: Moderator');
-		console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+		console.log('\n📋 Login with the SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD you configured.');
 		console.log('\n📊 Data Summary:');
 		console.log(`   ${institutions.length} Institutions created`);
 		console.log(`   ${reports.length} Reports created`);

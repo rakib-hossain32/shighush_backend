@@ -8,8 +8,8 @@ export interface ICounter extends Document {
 
 const counterSchema = new Schema<ICounter>(
 	{
-		key: { type: String, required: true, unique: true },
-		seq: { type: Number, default: 0 },
+		key: { type: String, required: true, unique: true, maxlength: 100 },
+		seq: { type: Number, default: 0, min: 0 },
 		lastModeratorId: { type: Schema.Types.ObjectId, ref: 'User' },
 	},
 	{ timestamps: true }

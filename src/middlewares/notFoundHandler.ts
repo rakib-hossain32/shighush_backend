@@ -3,14 +3,19 @@ import ApiError from '@/utils/ApiError';
 import { Constants } from '@/config/constants';
 
 export const notFoundHandler = (
-	req: Request,
+	_req: Request,
 	_res: Response,
 	next: NextFunction,
 ) => {
+	// Deliberately do not echo the requested URL back: it may contain
+	// sensitive query parameters.
 	next(
 		new ApiError(
 			Constants.HTTP_STATUS.NOT_FOUND,
-			`Route not found: ${req.method} ${req.originalUrl}`,
+			'চাওয়া ঠিকানাটি পাওয়া যায়নি।',
+			true,
+			true,
+			'NOT_FOUND',
 		),
 	);
 };

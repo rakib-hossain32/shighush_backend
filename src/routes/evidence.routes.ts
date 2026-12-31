@@ -2,31 +2,55 @@ import { Router } from 'express';
 import {
 	uploadEvidence,
 	listEvidence,
+	downloadEvidence,
 	verifyEvidence,
 	deleteEvidence,
+	authorizeEvidenceAccess,
+	requireEvidenceStorage,
 } from '@/controllers/evidence.controller';
-import { authenticate, authorize } from '@/middlewares/auth.middleware';
+import {
+	authenticate,
+	authorize,
+	optionalAuth,
+} from '@/middlewares/auth.middleware';
 import { upload } from '@/middlewares/upload.middleware';
+import { evidenceUploadRateLimit } from '@/middlewares/rateLimit.middleware';
 
 const router = Router();
 
-// Public routes
-router.post('/reports/:reportId/evidence', upload.single('file'), uploadEvidence);
-router.get('/reports/:reportId/evidence', listEvidence);
+// Evidence is never public: staff JWT (Admin, or the assigned Moderator)
+// or the reporter's secret token in the X-Report-Token header.
+// Authorisation runs before multer parses the uploaded file.
+router.post(
+	'/reports/:reportId/evidence',
+	evidenceUploadRateLimit,
+	optionalAuth,
+	authorizeEvidenceAccess,
+	requireEvidenceStorage,
+	upload.single('file'),
+	uploadEvidence,
+);
+router.get(
+	'/reports/:reportId/evidence',
+	optionalAuth,
+	authorizeEvidenceAccess,
+	listEvidence,
+);
+router.get('/evidence/:id/download', optionalAuth, downloadEvidence);
 
-// Protected routes
+// Staff-only moderation actions
 router.patch(
 	'/evidence/:id/verify',
 	authenticate,
 	authorize('report:review'),
-	verifyEvidence
+	verifyEvidence,
 );
 
 router.delete(
 	'/evidence/:id',
 	authenticate,
 	authorize('report:remove'),
-	deleteEvidence
+	deleteEvidence,
 );
 
 export default router;

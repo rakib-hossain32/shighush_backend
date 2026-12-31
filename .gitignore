@@ -4,6 +4,8 @@
 
 # Node modules
 node_modules/
+uploads/
+.tmp/
 jspm_packages/
 bower_components/
 

@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { ZodSchema, ZodError } from 'zod';
 import { Constants } from '@/config/constants';
+import ApiError from '@/utils/ApiError';
 
 /**
  * Generic route-level Zod validation middleware.
@@ -8,11 +9,13 @@ import { Constants } from '@/config/constants';
  * Usage:
  *   router.post('/reports', validate(createReportSchema), createReport);
  *
- * On failure returns 400 with:
- *   { success: false, errors: [{ field: string, message: string }] }
+ * On failure the error is forwarded to the central error handler, which
+ * responds with the consistent envelope:
+ *   { success: false, message, error: { code: 'VALIDATION_ERROR', message,
+ *     details: [{ field, message }] } }
  */
 export function validate<T>(schema: ZodSchema<T>) {
-	return (req: Request, res: Response, next: NextFunction): void => {
+	return (req: Request, _res: Response, next: NextFunction): void => {
 		const result = schema.safeParse(req.body);
 
 		if (!result.success) {
@@ -20,14 +23,15 @@ export function validate<T>(schema: ZodSchema<T>) {
 				field: e.path.join('.'),
 				message: e.message,
 			}));
-
-			const summary = errors.map((e) => `${e.field}: ${e.message}`).join('; ');
-
-			res.status(Constants.HTTP_STATUS.BAD_REQUEST).json({
-				success: false,
-				message: `Validation failed: ${summary}`,
-				errors,
-			});
+			next(
+				new ApiError(
+					Constants.HTTP_STATUS.BAD_REQUEST,
+					'দেওয়া তথ্য সঠিক নয়।',
+					errors,
+					true,
+					'VALIDATION_ERROR',
+				),
+			);
 			return;
 		}
 

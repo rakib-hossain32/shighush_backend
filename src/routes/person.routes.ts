@@ -1,31 +1,37 @@
 import { Router } from 'express';
 import {
 	listPeople,
+	listPersonCandidates,
 	getPersonBySlug,
 	createPerson,
 	updatePersonVisibility,
 } from '@/controllers/person.controller';
-import { authenticate, authorize } from '@/middlewares/auth.middleware';
+import {
+	authenticate,
+	authorize,
+	optionalAuth,
+} from '@/middlewares/auth.middleware';
 
 const router = Router();
 
-// Public routes
-router.get('/', listPeople);
-router.get('/:slug', getPersonBySlug);
-
-// Protected routes (ADMIN only)
-router.post(
-	'/',
+// Public routes (optionalAuth lets staff see hidden/redacted people)
+router.get('/', optionalAuth, listPeople);
+// Admin only (person:write); MUST precede /:slug
+router.get(
+	'/candidates',
 	authenticate,
 	authorize('person:write'),
-	createPerson
+	listPersonCandidates,
 );
+router.get('/:slug', optionalAuth, getPersonBySlug);
 
+// Protected routes (ADMIN only)
+router.post('/', authenticate, authorize('person:write'), createPerson);
 router.patch(
 	'/:id/visibility',
 	authenticate,
 	authorize('person:write'),
-	updatePersonVisibility
+	updatePersonVisibility,
 );
 
 export default router;

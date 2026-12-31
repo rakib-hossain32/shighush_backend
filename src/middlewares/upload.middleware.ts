@@ -1,83 +1,43 @@
 import multer from 'multer';
-import path from 'path';
-import fs from 'fs';
 import ApiError from '@/utils/ApiError';
 import { Constants } from '@/config/constants';
+import {
+	ALLOWED_UPLOAD_MIME_TYPES,
+	MAX_EVIDENCE_FILE_SIZE,
+} from '@/utils/fileType';
 
-const isVercel = !!process.env.VERCEL;
-
-// Configure storage based on environment
-let storage: multer.StorageEngine;
-
-if (isVercel) {
-	// Vercel serverless: use memory storage (no writable filesystem)
-	storage = multer.memoryStorage();
-} else {
-	// Local development: use disk storage
-	const uploadsDir = path.join(process.cwd(), 'uploads');
-	if (!fs.existsSync(uploadsDir)) {
-		fs.mkdirSync(uploadsDir, { recursive: true });
-	}
-
-	storage = multer.diskStorage({
-		destination: (_req, _file, cb) => {
-			cb(null, uploadsDir);
-		},
-		filename: (_req, file, cb) => {
-			const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-			const ext = path.extname(file.originalname);
-			cb(null, `evidence-${uniqueSuffix}${ext}`);
-		},
-	});
-}
-
-// File filter - allow specific types
-const fileFilter = (_req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
-	const allowedTypes = [
-		// Images
-		'image/jpeg',
-		'image/jpg',
-		'image/png',
-		'image/webp',
-		// Documents
-		'application/pdf',
-		'application/msword',
-		'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-		// Audio
-		'audio/mpeg',
-		'audio/wav',
-		'audio/ogg',
-		// Video
-		'video/mp4',
-		'video/mpeg',
-		'video/webm',
-	];
-
-	if (allowedTypes.includes(file.mimetype)) {
+/**
+ * Evidence uploads are always received into memory first (works the same on
+ * local disk and serverless). The controller then verifies the file's magic
+ * bytes and hands it to the storage abstraction
+ * (services/evidenceStorage.service.ts) — multer never writes to disk and
+ * `req.file.filename` is never relied upon.
+ */
+const fileFilter: multer.Options['fileFilter'] = (_req, file, cb) => {
+	if (
+		(ALLOWED_UPLOAD_MIME_TYPES as readonly string[]).includes(file.mimetype)
+	) {
 		cb(null, true);
 	} else {
 		cb(
 			new ApiError(
 				Constants.HTTP_STATUS.BAD_REQUEST,
-				`File type not allowed: ${file.mimetype}`
-			) as any
+				'এই ধরনের ফাইল আপলোড করা যাবে না। ছবি, PDF, নথি, অডিও বা ভিডিও দিন।',
+				true,
+				true,
+				'FILE_TYPE_NOT_ALLOWED',
+			),
 		);
 	}
 };
 
-// Create multer instance
 export const upload = multer({
-	storage,
+	storage: multer.memoryStorage(),
 	fileFilter,
 	limits: {
-		fileSize: 10 * 1024 * 1024, // 10MB limit
+		fileSize: MAX_EVIDENCE_FILE_SIZE,
+		files: 1,
+		fields: 5,
+		fieldSize: 10 * 1024,
 	},
 });
-
-// Helper to get file type from mimetype
-export const getFileType = (mimetype: string): 'document' | 'image' | 'audio' | 'video' => {
-	if (mimetype.startsWith('image/')) return 'image';
-	if (mimetype.startsWith('audio/')) return 'audio';
-	if (mimetype.startsWith('video/')) return 'video';
-	return 'document';
-};

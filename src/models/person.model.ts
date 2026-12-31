@@ -1,9 +1,12 @@
-import { Schema, model, Document } from 'mongoose';
+import { Schema, model, Document, Types } from 'mongoose';
 
 export interface IPerson extends Document {
 	slug: string;
 	name: string;
 	designation?: string;
+	institutionId?: Types.ObjectId;
+	institutionSlug?: string;
+	publicNote?: string;
 	nameVisibility: 'hidden' | 'published' | 'redacted';
 	reportCount: number;
 	verifiedCount: number;
@@ -13,22 +16,26 @@ export interface IPerson extends Document {
 
 const personSchema = new Schema<IPerson>(
 	{
-		slug: { type: String, required: true, unique: true },
-		name: { type: String, required: true },
-		designation: { type: String },
+		slug: { type: String, required: true, unique: true, maxlength: 100, match: /^[a-z0-9-]+$/ },
+		name: { type: String, required: true, trim: true, maxlength: 120 },
+		designation: { type: String, trim: true, maxlength: 120 },
+		institutionId: { type: Schema.Types.ObjectId, ref: 'Institution' },
+		institutionSlug: { type: String, trim: true, maxlength: 100 },
+		publicNote: { type: String, trim: true, maxlength: 1000 },
 		nameVisibility: { 
 			type: String, 
 			enum: ['hidden', 'published', 'redacted'], 
 			default: 'hidden' 
 		},
-		reportCount: { type: Number, default: 0 },
-		verifiedCount: { type: Number, default: 0 },
+		reportCount: { type: Number, default: 0, min: 0 },
+		verifiedCount: { type: Number, default: 0, min: 0 },
 	},
 	{ timestamps: true }
 );
 
 // slug index is already created by unique: true, no need to duplicate
-personSchema.index({ nameVisibility: 1 });
+personSchema.index({ nameVisibility: 1, reportCount: -1 });
+personSchema.index({ name: 1 });
 
 const Person = model<IPerson>('Person', personSchema);
 export default Person;

@@ -5,73 +5,433 @@ import User from '@/models/user.model';
 import Evidence from '@/models/evidence.model';
 import {
 	ACTIVE_REPORT_STATUSES,
-	assertActiveReport,
+	TERMINAL_REPORT_STATUSES,
 	assertDecisionAllowed,
 	assertReviewAccess,
+	canViewInternal,
+	moderatorReadScope,
 } from '@/utils/moderationPolicy';
-import { randomBytes } from 'crypto';
-import Report from '@/models/report.model';
-import AuditLog from '@/models/auditLog.model';
+import Report, { type ReportStatus } from '@/models/report.model';
 import { Constants } from '@/config/constants';
 import ApiError from '@/utils/ApiError';
-import { AuthRequest } from '@/middlewares/auth.middleware';
+import { AuthRequest, type AuthUser } from '@/middlewares/auth.middleware';
 import { detectPii, summarisePii } from '@/utils/piiDetection';
-import { generateCaseId } from '@/utils/caseId';
 import { type CreateReportInput } from '@/validation/report.validation';
 import { officeNameBn } from '@/utils/officeNameBn';
+import { caseIdLookupValues } from '@/utils/caseId';
 import { getNextRoundRobinModerator } from '@/utils/moderatorAssignment';
+import {
+	generateSecretToken,
+	hashSecretToken,
+} from '@/utils/secretToken';
+import {
+	resolveInstitutionId,
+	recomputeInstitutionCounts,
+} from '@/services/institutionLink.service';
+import { recomputePersonCountsForAccusedName } from '@/services/personLink.service';
+import { nextCaseId } from '@/services/caseId.service';
+import { writeAuditLog } from '@/services/audit.service';
+import InstitutionResponse from '@/models/institutionResponse.model';
+import {
+	transformInstitutionResponse,
+	type InstitutionResponseLike,
+} from '@/controllers/institutionResponse.controller';
+import { buildTimeline, recordStatusEvent } from '@/utils/timeline';
+import {
+	notifyAdminNewReport,
+	notifyReportStatusChange,
+} from '@/services/mail.service';
+import {
+	escapeRegExp,
+	paginationMeta,
+	parsePagination,
+	stringListQueryParam,
+	stringQueryParam,
+} from '@/utils/pagination';
 
 /** Extended request type carrying data pre-validated by the validate() middleware. */
 type ValidatedRequest<T> = Request & { validated: T };
 
+const ALL_STATUSES: ReportStatus[] = [
+	'received',
+	'submitted',
+	'needs_info',
+	'under_review',
+	'awaiting_redaction',
+	'published',
+	'rejected',
+	'archived',
+	'removed',
+	'resolved',
+];
+
+const CATEGORIES = [
+	'bribery',
+	'extortion',
+	'service_denial',
+	'harassment',
+	'abuse_of_power',
+	'procurement_irregularity',
+	'fraud',
+	'other',
+];
+
+const VERIFICATION_LEVELS = [
+	'unverified',
+	'evidence_attached',
+	'corroborated',
+	'official_record',
+];
+
+function notFound(): ApiError {
+	return new ApiError(
+		Constants.HTTP_STATUS.NOT_FOUND,
+		'নথি পাওয়া যায়নি।',
+		true,
+		true,
+		'NOT_FOUND',
+	);
+}
+
+function validationError(error: z.ZodError): ApiError {
+	return new ApiError(
+		Constants.HTTP_STATUS.BAD_REQUEST,
+		'দেওয়া তথ্য সঠিক নয়।',
+		error.errors.map((e) => ({ field: e.path.join('.'), message: e.message })),
+		true,
+		'VALIDATION_ERROR',
+	);
+}
+
+interface ReportLike {
+	_id: unknown;
+	caseId?: string;
+	title?: string;
+	summary?: string;
+	institutionName?: string;
+	institutionNameUnknown?: boolean;
+	institutionId?:
+		| { _id?: unknown; nameBn?: string; slug?: string; category?: string }
+		| Types.ObjectId
+		| string;
+	category?: string;
+	area?: string;
+	officeName?: string;
+	incidentDate?: Date;
+	incidentDatePrecision?: string;
+	narrative?: string;
+	rawNarrative?: string;
+	moneyAmount?: number;
+	moneyType?: string;
+	officialFee?: number;
+	accusedName?: string;
+	accusedDesignation?: string;
+	serviceName?: string;
+	referenceNumber?: string;
+	enableAnonymousInbox?: boolean;
+	status?: string;
+	verificationLevel?: string;
+	publishedAt?: Date;
+	reviewedBy?: unknown;
+	assignedTo?: { _id?: unknown; name?: string } | Types.ObjectId | string;
+	moderatorNote?: string;
+	moderatorNotes?: Array<{
+		_id?: unknown;
+		author?: { name?: string } | Types.ObjectId | string;
+		body: string;
+		at: Date;
+	}>;
+	redactionNotes?: string;
+	piiFindings?: string[];
+	consent?: unknown;
+	statusHistory?: Array<{
+		status: string;
+		note?: string;
+		source?: string;
+		at?: Date;
+		_id?: unknown;
+	}>;
+	createdAt?: Date;
+	updatedAt?: Date;
+}
+
+function assignedIdOf(report: ReportLike): string | undefined {
+	const assigned = report.assignedTo;
+	if (!assigned) return undefined;
+	if (typeof assigned === 'object' && '_id' in assigned && assigned._id) {
+		return String(assigned._id);
+	}
+	return String(assigned);
+}
+
 /**
- * Create new report (PUBLIC endpoint)
+ * Whitelist transform — the ONLY way report data leaves the API.
+ * Public fields are always present; internal fields (raw narrative,
+ * moderator notes, PII findings, consent record, assignment) are added
+ * only for Admin / assigned-or-unassigned Moderator. Secret token hash
+ * is never selected and never serialised.
+ */
+function transformReport(
+	report: ReportLike,
+	options: {
+		responses?: unknown[];
+		internal?: boolean;
+	} = {},
+): Record<string, unknown> {
+	const institution =
+		report.institutionId &&
+		typeof report.institutionId === 'object' &&
+		'nameBn' in report.institutionId
+			? report.institutionId
+			: undefined;
+	const institutionData = {
+		id: institution?._id ? String(institution._id) : '',
+		nameBn:
+			institution?.nameBn || report.institutionName || 'অজানা প্রতিষ্ঠান',
+		slug: institution?.slug || '',
+		...(institution?.category ? { category: institution.category } : {}),
+	};
+
+	const title =
+		report.title?.trim() ||
+		(report.narrative ? report.narrative.slice(0, 75).trim() : '') ||
+		`${institutionData.nameBn}-এ অনিয়মের অভিযোগ`;
+	const summary =
+		report.summary?.trim() ||
+		(report.narrative
+			? report.narrative.length > 140
+				? `${report.narrative.slice(0, 140).trim()}...`
+				: report.narrative
+			: '');
+
+	const base: Record<string, unknown> = {
+		id: String(report._id),
+		publicId: report.caseId || '',
+		slug: report.caseId || String(report._id),
+		caseId: report.caseId || '',
+		title,
+		summary,
+		narrative: report.narrative || '',
+		category: report.category || 'other',
+		status: report.status || 'received',
+		verificationLevel: report.verificationLevel || 'unverified',
+		institution: institutionData,
+		institutionName: report.institutionName || institutionData.nameBn,
+		institutionNameUnknown: Boolean(report.institutionNameUnknown),
+		area: report.area || '',
+		officeName: officeNameBn(report.officeName),
+		location: {
+			area: report.area || '',
+			officeName: officeNameBn(report.officeName),
+		},
+		incidentDate: {
+			from: report.incidentDate
+				? new Date(report.incidentDate).toISOString()
+				: '',
+			precision: report.incidentDatePrecision || 'exact',
+		},
+		incidentDatePrecision: report.incidentDatePrecision || 'exact',
+		money:
+			report.moneyAmount != null
+				? {
+						amount: report.moneyAmount,
+						currency: 'BDT',
+						type: report.moneyType || 'unknown',
+						officialFee: report.officialFee,
+					}
+				: undefined,
+		moneyAmount: report.moneyAmount,
+		moneyType: report.moneyType,
+		officialFee: report.officialFee,
+		accusedName: report.accusedName,
+		accusedDesignation: report.accusedDesignation,
+		serviceName: report.serviceName,
+		referenceNumber: report.referenceNumber,
+		enableAnonymousInbox: Boolean(report.enableAnonymousInbox),
+		evidence: [],
+		responses: options.responses ?? [],
+		timeline: buildTimeline(
+			{
+				status: report.status || 'received',
+				createdAt: report.createdAt,
+				publishedAt: report.publishedAt,
+				statusHistory: report.statusHistory,
+			},
+			options.internal ? 'track' : 'public',
+		),
+		submittedAt: report.createdAt
+			? new Date(report.createdAt).toISOString()
+			: new Date().toISOString(),
+		createdAt: report.createdAt
+			? new Date(report.createdAt).toISOString()
+			: undefined,
+		publishedAt: report.publishedAt
+			? new Date(report.publishedAt).toISOString()
+			: '',
+		updatedAt: report.updatedAt
+			? new Date(report.updatedAt).toISOString()
+			: new Date().toISOString(),
+	};
+
+	if (!options.internal) return base;
+
+	const assigned = report.assignedTo;
+	return {
+		...base,
+		rawNarrative: report.rawNarrative || report.narrative || '',
+		assignedTo: assigned
+			? {
+					id: assignedIdOf(report),
+					name:
+						typeof assigned === 'object' && 'name' in assigned
+							? assigned.name || 'মডারেটর'
+							: 'মডারেটর',
+				}
+			: undefined,
+		moderatorNote: report.moderatorNote,
+		moderatorNotes: (report.moderatorNotes || []).map((note, index) => ({
+			id: String(note._id || index),
+			author:
+				note.author && typeof note.author === 'object' && 'name' in note.author
+					? note.author.name || 'মডারেটর'
+					: 'মডারেটর',
+			body: note.body,
+			at: note.at,
+		})),
+		redactionNotes: report.redactionNotes,
+		piiFindings: report.piiFindings || [],
+		consent: report.consent,
+		reviewedBy: report.reviewedBy ? String(report.reviewedBy) : undefined,
+		statusHistory: report.statusHistory || [],
+		accused:
+			report.accusedName || report.accusedDesignation
+				? [
+						{
+							nameSubmitted: report.accusedName,
+							designationSubmitted: report.accusedDesignation,
+						},
+					]
+				: [],
+	};
+}
+
+function internalFor(report: ReportLike, user: AuthUser | undefined): boolean {
+	return canViewInternal(
+		{
+			status: report.status || '',
+			assignedTo: assignedIdOf(report)
+				? { toString: () => assignedIdOf(report) as string }
+				: null,
+		},
+		user,
+	);
+}
+
+/**
+ * Create new report (PUBLIC endpoint, consent mandatory).
  */
 export const createReport = async (
 	req: Request,
 	res: Response,
 	next: NextFunction,
-) => {
+): Promise<void> => {
 	try {
-		// Data is pre-validated and typed by the validate(createReportSchema) middleware.
 		const data = (req as ValidatedRequest<CreateReportInput>).validated;
 
-		// Detect PII in narrative
-		const piiFindings = detectPii(data.narrative);
-		const piiSummary = summarisePii(piiFindings);
+		const piiSummary = summarisePii(
+			[
+				data.title,
+				data.institutionName,
+				data.officeName,
+				data.narrative,
+				data.accusedName,
+				data.accusedDesignation,
+				data.serviceName,
+				data.referenceNumber,
+			].flatMap((field) => detectPii(field)),
+		);
 
-		// Generate case ID and one-time secret token
-		const reportCount = await Report.countDocuments();
-		const caseId = generateCaseId(reportCount + 1);
-		const secretToken = randomBytes(32).toString('hex');
-
-		// Auto-assign to next moderator via Round-Robin
+		const secretToken = generateSecretToken();
 		const autoAssignedModerator = await getNextRoundRobinModerator();
+		const institutionId = await resolveInstitutionId({
+			institutionId: data.institutionId,
+			institutionSlug: data.institutionSlug,
+			institutionName: data.institutionName,
+			institutionNameUnknown: data.institutionNameUnknown,
+		});
 
-		// Create report
-		const report = await Report.create({
-			caseId,
-			secretToken,
-			...data,
-			officeName: officeNameBn(data.officeName),
-			incidentDate: new Date(data.incidentDate),
-			piiFindings: piiSummary,
-			status: 'received',
-			verificationLevel: 'unverified',
-			assignedTo: autoAssignedModerator?.id || undefined,
+		const {
+			institutionId: _institutionId,
+			institutionSlug: _institutionSlug,
+			institutionGroup: _institutionGroup,
+			truthAcknowledged,
+			policyAcknowledged,
+			policyVersion,
+			contactReason: _contactReason,
+			...reportData
+		} = data;
+		void _institutionId;
+		void _institutionSlug;
+		void _institutionGroup;
+		void _contactReason;
+
+		// Atomic caseId allocation with unique-index retry as a backstop
+		// (e.g. a legacy row already holds the allocated number).
+		let report: InstanceType<typeof Report> | undefined;
+		let lastError: unknown;
+		for (let attempt = 0; attempt < 5 && !report; attempt += 1) {
+			const caseId = await nextCaseId();
+			try {
+				report = await Report.create({
+					...reportData,
+					institutionName: data.institutionNameUnknown
+						? data.institutionName || 'অজানা প্রতিষ্ঠান'
+						: data.institutionName,
+					institutionId,
+					caseId,
+					secretTokenHash: hashSecretToken(secretToken),
+					officeName: officeNameBn(data.officeName),
+					incidentDate: new Date(data.incidentDate),
+					piiFindings: piiSummary,
+					consent: {
+						truthAcknowledged,
+						policyAcknowledged,
+						policyVersion,
+						acknowledgedAt: new Date(),
+					},
+					status: 'received',
+					verificationLevel: 'unverified',
+					assignedTo: autoAssignedModerator?.id || undefined,
+					statusHistory: [
+						{
+							status: 'received',
+							note: 'অভিযোগ নথিভুক্ত হয়েছে',
+							source: 'submit',
+							at: new Date(),
+						},
+					],
+				});
+			} catch (err) {
+				lastError = err;
+				if ((err as { code?: number }).code !== 11000) throw err;
+			}
+		}
+		if (!report) throw lastError;
+
+		const notification = await notifyAdminNewReport({
+			caseId: report.caseId,
+			category: report.category,
+			area: report.area,
 		});
 
 		res.status(Constants.HTTP_STATUS.CREATED).json({
 			success: true,
 			data: {
 				caseId: report.caseId,
-				id: report._id,
-				/**
-				 * secretToken is returned exactly once at submission time.
-				 * It is NEVER stored in plain text after this response.
-				 * The reporter must save it immediately.
-				 */
+				id: report._id.toString(),
+				/** Returned exactly once; only its SHA-256 hash is stored. */
 				secretToken,
+				notification: notification.status,
 				message:
 					'রিপোর্ট সফলভাবে জমা হয়েছে। রিভিউ করার পর প্রকাশ করা হবে।',
 			},
@@ -82,474 +442,357 @@ export const createReport = async (
 };
 
 /**
- * List reports (PUBLIC for published, ADMIN for all)
+ * List reports.
+ * Public: published only. Admin: all. Moderator: assigned + unassigned
+ * + published (never another moderator's unpublished reports).
  */
 export const listReports = async (
 	req: Request,
 	res: Response,
 	next: NextFunction,
-) => {
+): Promise<void> => {
 	try {
-		const authReq = req as AuthRequest;
-		const isStaff = !!authReq.user;
+		const user = (req as AuthRequest).user;
+		const isStaff = Boolean(user);
+		const { page, limit, skip } = parsePagination(req);
 
-		const page = Math.max(1, parseInt(req.query.page as string) || 1);
-		const limit = Math.min(
-			100,
-			Math.max(1, parseInt(req.query.limit as string) || 20),
-		);
-		const skip = (page - 1) * limit;
+		const filters: Record<string, unknown> = {};
+		const andConditions: Record<string, unknown>[] = [];
 
-		type ReportFilter = Record<string, unknown>;
-		const filters: ReportFilter = {};
-
-		if (!isStaff) {
-			// Public only sees published reports
+		if (!user) {
 			filters.status = 'published';
 		} else {
-			// Staff (Admin/Moderator) can filter by status or view all
-			if (req.query.status) {
-				const rawStatus = req.query.status;
-				let statusList: string[] = [];
-				if (Array.isArray(rawStatus)) {
-					statusList = rawStatus.map(String);
-				} else if (typeof rawStatus === 'string') {
-					statusList = rawStatus.split(',').map((s) => s.trim());
-				}
-
-				if (statusList.includes('under_review'))
-					statusList.push('awaiting_redaction');
-				if (statusList.length > 0) {
-					// Map 'submitted' and 'received' synonymously
-					if (
-						statusList.includes('submitted') &&
-						!statusList.includes('received')
-					) {
-						statusList.push('received');
-					}
-					if (
-						statusList.includes('received') &&
-						!statusList.includes('submitted')
-					) {
-						statusList.push('submitted');
-					}
-					filters.status = { $in: statusList };
-				}
+			if (user.role === 'Moderator') {
+				andConditions.push(moderatorReadScope(user));
 			}
+			const statusList = stringListQueryParam(req, 'status').filter(
+				(status) => (ALL_STATUSES as string[]).includes(status),
+			);
+			if (statusList.includes('under_review')) {
+				statusList.push('awaiting_redaction');
+			}
+			if (
+				statusList.includes('submitted') &&
+				!statusList.includes('received')
+			) {
+				statusList.push('received');
+			}
+			if (
+				statusList.includes('received') &&
+				!statusList.includes('submitted')
+			) {
+				statusList.push('submitted');
+			}
+			if (statusList.length > 0) {
+				filters.status = { $in: [...new Set(statusList)] };
+			}
+
+			const view = stringQueryParam(req, 'view', 20);
+			if (view === 'completed') {
+				andConditions.push({
+					status: {
+						$in: ['published', 'resolved', 'rejected', 'removed', 'archived'],
+					},
+				});
+			} else if (view === 'queue' || view === 'active') {
+				andConditions.push({
+					status: { $in: ACTIVE_REPORT_STATUSES },
+					publishedAt: null,
+				});
+			}
+			const assignment = stringQueryParam(req, 'assignment', 20);
+			if (assignment === 'mine') filters.assignedTo = user.id;
+			if (assignment === 'unassigned') filters.assignedTo = null;
+		}
+
+		const categoryList = stringListQueryParam(req, 'category').filter((c) =>
+			CATEGORIES.includes(c),
+		);
+		if (categoryList.length > 0) filters.category = { $in: categoryList };
+
+		const areaList = stringListQueryParam(req, 'area', {
+			maxItems: 50,
+			maxLength: 100,
+		});
+		if (areaList.length > 0) filters.area = { $in: areaList };
+
+		const verificationList = stringListQueryParam(
+			req,
+			'verificationLevel',
+		).filter((v) => VERIFICATION_LEVELS.includes(v));
+		if (verificationList.length > 0) {
+			filters.verificationLevel = { $in: verificationList };
 		}
 
 		if (
 			isStaff &&
-			req.query.view !== undefined &&
-			req.query.view !== 'all'
+			(req.query.flaggedOnly === '1' || req.query.flaggedOnly === 'true')
 		) {
-			const statuses =
-				req.query.view === 'completed'
-					? [
-							'published',
-							'resolved',
-							'rejected',
-							'removed',
-							'archived',
-						]
-					: ACTIVE_REPORT_STATUSES;
-			filters.$and = [{ status: { $in: statuses } }];
-			if (req.query.view !== 'completed') filters.publishedAt = null;
-		}
-		if (isStaff && req.query.assignment === 'mine')
-			filters.assignedTo = authReq.user!.id;
-		if (isStaff && req.query.assignment === 'unassigned')
-			filters.assignedTo = null;
-
-		if (req.query.category) {
-			const rawCat = req.query.category;
-			if (Array.isArray(rawCat)) {
-				filters.category = { $in: rawCat };
-			} else if (typeof rawCat === 'string' && rawCat.includes(',')) {
-				filters.category = { $in: rawCat.split(',') };
-			} else {
-				filters.category = rawCat;
-			}
-		}
-
-		if (req.query.area) {
-			const rawArea = req.query.area;
-			if (Array.isArray(rawArea)) {
-				filters.area = { $in: rawArea };
-			} else if (typeof rawArea === 'string' && rawArea.includes(',')) {
-				filters.area = { $in: rawArea.split(',') };
-			} else {
-				filters.area = rawArea;
-			}
-		}
-
-		if (req.query.verificationLevel) {
-			const rawVl = req.query.verificationLevel;
-			if (Array.isArray(rawVl)) {
-				filters.verificationLevel = { $in: rawVl };
-			} else if (typeof rawVl === 'string' && rawVl.includes(',')) {
-				filters.verificationLevel = { $in: rawVl.split(',') };
-			} else {
-				filters.verificationLevel = rawVl;
-			}
-		}
-
-		if (req.query.flaggedOnly === '1' || req.query.flaggedOnly === 'true') {
 			filters['piiFindings.0'] = { $exists: true };
 		}
 
-		if (req.query.search && typeof req.query.search === 'string') {
-			const term = req.query.search
-				.trim()
-				.slice(0, 120)
-				.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-			if (term) {
-				filters.$or = [
+		const search = stringQueryParam(req, 'search', 120);
+		if (search) {
+			const term = escapeRegExp(search);
+			andConditions.push({
+				$or: [
 					{ caseId: { $regex: term, $options: 'i' } },
 					{ title: { $regex: term, $options: 'i' } },
 					{ narrative: { $regex: term, $options: 'i' } },
 					{ institutionName: { $regex: term, $options: 'i' } },
 					{ officeName: { $regex: term, $options: 'i' } },
-				];
-			}
+				],
+			});
 		}
+		if (andConditions.length > 0) filters.$and = andConditions;
+
+		const sortDirection =
+			stringQueryParam(req, 'sort', 20) === 'oldest' ? 1 : -1;
 
 		const [reports, total] = await Promise.all([
 			Report.find(filters)
 				.populate('institutionId', 'slug nameBn category')
-				.populate('assignedTo', 'name')
-				.sort({
-					createdAt: req.query.sort === 'oldest' ? 1 : -1,
-					_id: req.query.sort === 'oldest' ? 1 : -1,
-				})
+				.populate(isStaff ? [{ path: 'assignedTo', select: 'name' }] : [])
+				.sort({ createdAt: sortDirection, _id: sortDirection })
 				.skip(skip)
 				.limit(limit)
-				.select(
-					isStaff
-						? ''
-						: '-piiFindings -reviewedBy -rawNarrative -moderatorNote -moderatorNotes -redactionNotes -assignedTo',
-				)
 				.lean(),
 			Report.countDocuments(filters),
 		]);
 
-		// Transform reports to ensure consistent structure
-		const transformedReports = reports.map((report) => {
-			const r = report as typeof report & {
-				institutionId?: {
-					_id?: unknown;
-					nameBn?: string;
-					slug?: string;
-				};
-			};
-			const institutionData =
-				r.institutionId && typeof r.institutionId === 'object'
-					? {
-							id: String(r.institutionId._id ?? ''),
-							nameBn:
-								r.institutionId.nameBn ||
-								r.institutionName ||
-								'অজানা প্রতিষ্ঠান',
-							slug: r.institutionId.slug || '',
-						}
-					: {
-							id: '',
-							nameBn: r.institutionName || 'অজানা প্রতিষ্ঠান',
-							slug: '',
-						};
-
-			const fallbackTitle =
-				report.title?.trim() ||
-				(report.narrative
-					? report.narrative.slice(0, 75).trim()
-					: '') ||
-				`${institutionData.nameBn}-এ অনিয়মের অভিযোগ`;
-
-			const fallbackSummary =
-				report.summary?.trim() ||
-				(report.narrative
-					? report.narrative.length > 140
-						? `${report.narrative.slice(0, 140).trim()}...`
-						: report.narrative
-					: '');
-
-			return {
-				...report,
-				id: report._id.toString(),
-				assignedTo: report.assignedTo
-					? {
-							id: String(report.assignedTo._id),
-							name:
-								(
-									report.assignedTo as unknown as {
-										name?: string;
-									}
-								).name || 'মডারেটর',
-						}
-					: undefined,
-				money:
-					report.moneyAmount != null
-						? {
-								amount: report.moneyAmount,
-								type: report.moneyType,
-								officialFee: report.officialFee,
-							}
-						: undefined,
-				publicId: report.caseId || '',
-				title: fallbackTitle,
-				summary: fallbackSummary,
-				slug: report.caseId || report._id.toString(),
-				institution: institutionData,
-				location: {
-					area: report.area || '',
-					officeName: officeNameBn(report.officeName),
-				},
-				institutionNameUnknown: Boolean(report.institutionNameUnknown),
-				submittedAt:
-					(report.createdAt as Date | undefined)?.toISOString() ??
-					new Date().toISOString(),
-				publishedAt:
-					(report.publishedAt as Date | undefined)?.toISOString() ??
-					'',
-				updatedAt:
-					(report.updatedAt as Date | undefined)?.toISOString() ??
-					new Date().toISOString(),
-			};
-		});
-
-		// Return in ApiListResponse format
 		res.json({
-			data: transformedReports,
-			meta: {
-				page,
-				limit,
-				total,
-				totalPages: Math.ceil(total / limit),
-			},
+			success: true,
+			data: reports.map((report) =>
+				transformReport(report as ReportLike, {
+					internal: internalFor(report as ReportLike, user),
+				}),
+			),
+			meta: paginationMeta(page, limit, total),
 		});
 	} catch (err) {
 		next(err);
 	}
 };
 
-/**
- * Helper to transform a raw/lean Report document into consistent PublicReport shape
- */
-function transformReportToPublic(report: any) {
-	type PopulatedInstitution = {
-		_id?: unknown;
-		nameBn?: string;
-		slug?: string;
-		category?: string;
-	};
-	const rd = report as typeof report & {
-		institutionId?: PopulatedInstitution;
-	};
-	const institutionData =
-		rd.institutionId && typeof rd.institutionId === 'object'
-			? {
-					id: String(rd.institutionId._id ?? ''),
-					nameBn:
-						rd.institutionId.nameBn ||
-						rd.institutionName ||
-						'অজানা প্রতিষ্ঠান',
-					slug: rd.institutionId.slug || 'unknown',
-				}
-			: {
-					id: '',
-					nameBn: rd.institutionName || 'অজানা প্রতিষ্ঠান',
-					slug: 'unknown',
-				};
-
-	const fallbackTitle =
-		report.title?.trim() ||
-		(report.narrative ? report.narrative.slice(0, 75).trim() : '') ||
-		`${institutionData.nameBn}-এ অনিয়মের অভিযোগ`;
-
-	const fallbackSummary =
-		report.summary?.trim() ||
-		(report.narrative
-			? report.narrative.length > 140
-				? `${report.narrative.slice(0, 140).trim()}...`
-				: report.narrative
-			: '');
-
-	const timeline = [
-		{
-			id: 't-1',
-			status: 'submitted',
-			note: 'অভিযোগ নথিভুক্ত হয়েছে',
-			at:
-				(report.createdAt as Date | undefined)?.toISOString() ??
-				new Date().toISOString(),
-		},
-		...(report.status === 'published' && report.publishedAt
-			? [
-					{
-						id: 't-2',
-						status: 'published',
-						note: 'নাগরিক স্বার্থে যাচাই করে প্রকাশ করা হয়েছে',
-						at:
-							(
-								report.publishedAt as Date | undefined
-							)?.toISOString() ?? new Date().toISOString(),
-					},
-				]
-			: []),
-	];
-
-	return {
-		...report,
-		id: report._id.toString(),
-		publicId: report.caseId || '',
-		slug: report.caseId || report._id.toString(),
-		title: fallbackTitle,
-		summary: fallbackSummary,
-		narrative: report.narrative || '',
-		category: report.category || 'other',
-		status: report.status || 'submitted',
-		verificationLevel: report.verificationLevel || 'unverified',
-		institution: institutionData,
-		institutionNameUnknown: Boolean(report.institutionNameUnknown),
-		location: {
-			area: report.area || '',
-			officeName: officeNameBn(report.officeName),
-		},
-		incidentDate: {
-			from:
-				(report.incidentDate as Date | undefined)?.toISOString() ?? '',
-			precision: report.incidentDatePrecision || 'exact',
-		},
-		money:
-			report.moneyAmount !== undefined
-				? {
-						amount: report.moneyAmount,
-						currency: 'BDT',
-						type: report.moneyType || 'unknown',
-						officialFee: report.officialFee,
-					}
-				: undefined,
-		evidence: [],
-		timeline,
-		submittedAt:
-			(report.createdAt as Date | undefined)?.toISOString() ??
-			new Date().toISOString(),
-		publishedAt:
-			(report.publishedAt as Date | undefined)?.toISOString() ?? '',
-		updatedAt:
-			(report.updatedAt as Date | undefined)?.toISOString() ??
-			new Date().toISOString(),
-	};
+function safeDecode(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
 }
 
-/**
- * Get report by caseId (PUBLIC for published, ADMIN for all)
- */
+async function getReportDetail(
+	req: Request,
+	res: Response,
+	identifier: string,
+): Promise<void> {
+	const user = (req as AuthRequest).user;
+	const id = safeDecode(identifier).trim();
+	if (!id || id.length > 60) throw notFound();
+
+	const identity: Record<string, unknown> = Types.ObjectId.isValid(id)
+		? { $or: [{ _id: id }, { caseId: { $in: caseIdLookupValues(id) } }] }
+		: { caseId: { $in: caseIdLookupValues(id) } };
+
+	const scope: Record<string, unknown> = !user
+		? { status: 'published' }
+		: user.role === 'Moderator'
+			? moderatorReadScope(user)
+			: {};
+
+	// $and, not spread: both identity and moderator scope use $or, and a
+	// spread would let the scope silently overwrite the identity filter.
+	const report = await Report.findOne(
+		Object.keys(scope).length > 0 ? { $and: [identity, scope] } : identity,
+	)
+		.populate('institutionId', 'slug nameBn category')
+		.populate(
+			user
+				? [
+						{ path: 'assignedTo', select: 'name' },
+						{ path: 'moderatorNotes.author', select: 'name' },
+					]
+				: [],
+		)
+		.select(user ? '+rawNarrative' : '')
+		.lean();
+	if (!report) throw notFound();
+
+	const reportLike = report as ReportLike;
+	const internal = internalFor(reportLike, user);
+	const canSeePrivateResponse =
+		user?.role === 'Admin' ||
+		(user?.role === 'Moderator' && assignedIdOf(reportLike) === user.id);
+
+	const responseRows = await InstitutionResponse.find({
+		reportId: report._id,
+		...(internal ? {} : { status: 'published' }),
+	})
+		.select(canSeePrivateResponse ? '+contactEmail' : '')
+		.sort({ respondedAt: 1 })
+		.limit(50)
+		.lean();
+
+	const transformed = transformReport(reportLike, {
+		internal,
+		responses: responseRows.map((row) =>
+			transformInstitutionResponse(row as InstitutionResponseLike, {
+				staff: internal,
+				includeContactEmail: canSeePrivateResponse,
+			}),
+		),
+	});
+
+	if (internal) {
+		const evidence = await Evidence.find({ reportId: report._id })
+			.sort({ createdAt: -1 })
+			.limit(Constants.EVIDENCE.MAX_PER_REPORT)
+			.lean();
+		transformed.evidence = evidence.map((item) => ({
+			id: String(item._id),
+			title: item.originalFilename || 'সংযুক্ত প্রমাণ',
+			type: item.type,
+			visibility: item.visibility ?? 'private',
+			verified: item.verified,
+			reviewPath: `/api/evidence/${String(item._id)}/download`,
+			...(item.visibility === 'redacted_public'
+				? { publicPath: `/api/evidence/${String(item._id)}/download` }
+				: {}),
+			detail: `${Math.ceil(item.fileSize / 1024)} KB`,
+		}));
+	} else if (report.status === 'published') {
+		// Public surface: only evidence a moderator explicitly verified and
+		// marked redacted_public. Original filenames (which can carry PII)
+		// are never exposed; a generic title is used instead.
+		const evidence = await Evidence.find({
+			reportId: report._id,
+			visibility: 'redacted_public',
+			verified: true,
+		})
+			.sort({ createdAt: -1 })
+			.limit(Constants.EVIDENCE.MAX_PER_REPORT)
+			.lean();
+		transformed.evidence = evidence.map((item) => ({
+			id: String(item._id),
+			title: 'সংযুক্ত প্রমাণ',
+			type: item.type,
+			visibility: 'redacted_public',
+			verified: true,
+			publicPath: `/api/evidence/${String(item._id)}/download`,
+			detail: `${Math.ceil(item.fileSize / 1024)} KB`,
+		}));
+	}
+
+	res.json({ success: true, data: transformed });
+}
+
+/** GET /reports/case/:caseId — optionalAuth gives staff their scoped view. */
 export const getReportByCaseId = async (
 	req: Request,
 	res: Response,
 	next: NextFunction,
-) => {
+): Promise<void> => {
 	try {
-		const rawCaseId = req.params.caseId;
-		const caseId = Array.isArray(rawCaseId)
-			? rawCaseId[0]
-			: String(rawCaseId ?? '');
-		const authReq = req as AuthRequest;
-		const isStaff = !!authReq.user;
-
-		const decodedId = decodeURIComponent(caseId);
-		const filters: Record<string, any> = {
-			$or: [
-				{ caseId: caseId },
-				{ caseId: decodedId },
-				{
-					caseId: {
-						$regex: new RegExp(
-							`^${caseId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
-							'i',
-						),
-					},
-				},
-			],
-		};
-		if (!isStaff) {
-			filters.status = 'published';
-		}
-
-		const report = await Report.findOne(filters)
-			.populate('institutionId', 'slug nameBn category')
-			.populate(
-				isStaff
-					? [
-							{ path: 'assignedTo', select: 'name' },
-							{ path: 'moderatorNotes.author', select: 'name' },
-						]
-					: [],
-			)
-			.select(
-				isStaff
-					? '+rawNarrative'
-					: '-piiFindings -reviewedBy -secretToken -rawNarrative -moderatorNote -moderatorNotes -redactionNotes -assignedTo',
-			)
-			.lean();
-
-		if (!report) {
-			throw new ApiError(
-				Constants.HTTP_STATUS.NOT_FOUND,
-				'Report not found',
-			);
-		}
-
-		const transformedReport = transformReportToPublic(report);
-
-		res.json({
-			data: transformedReport,
-		});
+		await getReportDetail(req, res, String(req.params.caseId ?? ''));
 	} catch (err) {
 		next(err);
 	}
 };
 
+/** GET /reports/:id — id or caseId (slug), same scope rules. */
+export const getReportById = async (
+	req: Request,
+	res: Response,
+	next: NextFunction,
+): Promise<void> => {
+	try {
+		await getReportDetail(req, res, String(req.params.id ?? ''));
+	} catch (err) {
+		next(err);
+	}
+};
+
+const updateStatusSchema = z
+	.object({
+		status: z
+			.enum([
+				'under_review',
+				'needs_info',
+				'awaiting_redaction',
+				'published',
+				'rejected',
+				'archived',
+				'removed',
+				'resolved',
+			])
+			.optional(),
+		decision: z
+			.enum([
+				'publish',
+				'request_info',
+				'await_redaction',
+				'under_review',
+				'reject',
+				'remove',
+				'archive',
+				'resolve',
+			])
+			.optional(),
+		verificationLevel: z
+			.enum([
+				'unverified',
+				'evidence_attached',
+				'corroborated',
+				'official_record',
+			])
+			.optional(),
+		publicTitle: z.string().trim().max(200).optional(),
+		title: z.string().trim().max(200).optional(),
+		publicSummary: z.string().trim().max(1000).optional(),
+		summary: z.string().trim().max(1000).optional(),
+		publicNarrative: z.string().trim().max(20000).optional(),
+		redactionNotes: z.string().trim().max(2000).optional(),
+		moderatorNote: z.string().trim().max(2000).optional(),
+		expectedUpdatedAt: z.string().datetime().optional(),
+		/**
+		 * Moderator attestation that the public text was checked for
+		 * personal data. Mandatory for publish (enforced below, also when
+		 * an Admin PII override is used) and recorded in the audit log.
+		 */
+		piiAttested: z.boolean().optional(),
+		piiOverrideReason: z.string().trim().min(10).max(500).optional(),
+		institutionId: z.string().trim().max(40).nullable().optional(),
+		institutionSlug: z.string().trim().max(100).optional(),
+	})
+	.strict();
+
+const DECISION_TO_STATUS: Record<string, ReportStatus> = {
+	publish: 'published',
+	request_info: 'needs_info',
+	await_redaction: 'awaiting_redaction',
+	under_review: 'under_review',
+	reject: 'rejected',
+	remove: 'removed',
+	archive: 'archived',
+	resolve: 'resolved',
+};
+
 /**
- * Update report status / moderation decision (ADMIN/MODERATOR)
+ * Update report status / moderation decision (assigned Moderator or Admin).
+ * Verification claims must be backed by evidence: evidence_attached needs
+ * at least one evidence file, official_record needs a verified one.
  */
 export const updateReportStatus = async (
 	req: Request,
 	res: Response,
 	next: NextFunction,
-) => {
+): Promise<void> => {
 	try {
 		const { id } = req.params;
-		const authReq = req as AuthRequest;
-		const payload = z
-			.object({
-				status: z
-					.enum(['under_review', 'published', 'rejected', 'removed'])
-					.optional(),
-				decision: z
-					.enum(['publish', 'request_info', 'reject', 'remove'])
-					.optional(),
-				verificationLevel: z
-					.enum([
-						'unverified',
-						'evidence_attached',
-						'corroborated',
-						'official_record',
-					])
-					.optional(),
-				publicTitle: z.string().trim().max(200).optional(),
-				title: z.string().trim().max(200).optional(),
-				publicSummary: z.string().trim().max(1000).optional(),
-				summary: z.string().trim().max(1000).optional(),
-				publicNarrative: z.string().trim().max(20000).optional(),
-				redactionNotes: z.string().trim().max(2000).optional(),
-				moderatorNote: z.string().trim().max(2000).optional(),
-				expectedUpdatedAt: z.string().datetime().optional(),
-			})
-			.safeParse(req.body);
-		if (!payload.success)
-			throw new ApiError(400, 'সিদ্ধান্তের তথ্য সঠিক নয়।');
+		const user = (req as AuthRequest).user!;
+		const parsed = updateStatusSchema.safeParse(req.body);
+		if (!parsed.success) throw validationError(parsed.error);
 		const {
 			status,
 			decision,
@@ -562,137 +805,235 @@ export const updateReportStatus = async (
 			moderatorNote,
 			publicNarrative,
 			expectedUpdatedAt,
-		} = payload.data;
+			piiAttested,
+			piiOverrideReason,
+			institutionId: linkInstitutionId,
+			institutionSlug: linkInstitutionSlug,
+		} = parsed.data;
 
-		if (!Types.ObjectId.isValid(String(id)))
-			throw new ApiError(404, 'নথি পাওয়া যায়নি।');
+		if (!Types.ObjectId.isValid(String(id))) throw notFound();
 		const report = await Report.findById(id).select('+rawNarrative');
-		if (!report) {
-			throw new ApiError(
-				Constants.HTTP_STATUS.NOT_FOUND,
-				'Report not found',
-			);
-		}
+		if (!report) throw notFound();
 
 		const oldStatus = report.status;
-		let newStatus = status;
-
-		if (decision) {
-			switch (decision) {
-				case 'publish':
-					newStatus = 'published';
-					break;
-				case 'request_info':
-					newStatus = 'under_review';
-					break;
-				case 'reject':
-					newStatus = 'rejected';
-					break;
-				case 'remove':
-					newStatus = 'removed';
-					break;
-				default:
-					throw new ApiError(
-						Constants.HTTP_STATUS.BAD_REQUEST,
-						'Invalid decision',
-					);
-			}
-		}
-
-		if (
-			!newStatus ||
-			![
-				'received',
-				'under_review',
-				'awaiting_redaction',
-				'published',
-				'rejected',
-				'archived',
-				'removed',
-			].includes(newStatus)
-		) {
+		const newStatus: ReportStatus | undefined =
+			(decision ? DECISION_TO_STATUS[decision] : undefined) ?? status;
+		if (!newStatus) {
 			throw new ApiError(
 				Constants.HTTP_STATUS.BAD_REQUEST,
-				'Invalid status or decision',
+				'সিদ্ধান্ত বেছে নিন।',
+				true,
+				true,
+				'VALIDATION_ERROR',
+			);
+		}
+		if (status && decision && DECISION_TO_STATUS[decision] !== status) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'status ও decision মিলছে না।',
+				true,
+				true,
+				'VALIDATION_ERROR',
 			);
 		}
 
-		assertDecisionAllowed(report, authReq.user!, newStatus);
+		assertDecisionAllowed(report, user, newStatus);
 		if (
 			expectedUpdatedAt &&
 			new Date(expectedUpdatedAt).getTime() !== report.updatedAt.getTime()
-		)
+		) {
 			throw new ApiError(
 				409,
 				'নথিটি ইতিমধ্যে বদলেছে। পৃষ্ঠা রিফ্রেশ করে আবার দেখুন।',
+				true,
+				true,
+				'CONFLICT',
 			);
-		if (['rejected', 'removed'].includes(newStatus) && !moderatorNote)
-			throw new ApiError(400, 'সিদ্ধান্তের কারণ লিখুন।');
+		}
+
+		if (
+			['rejected', 'removed', 'needs_info'].includes(newStatus) &&
+			!moderatorNote
+		) {
+			throw new ApiError(
+				400,
+				'সিদ্ধান্তের কারণ লিখুন।',
+				true,
+				true,
+				'VALIDATION_ERROR',
+			);
+		}
+
+		// Evidence-backed verification levels.
+		const effectiveVerification = verificationLevel ?? report.verificationLevel;
+		if (
+			effectiveVerification === 'evidence_attached' ||
+			effectiveVerification === 'official_record'
+		) {
+			const evidenceFilter: Record<string, unknown> = {
+				reportId: report._id,
+			};
+			if (effectiveVerification === 'official_record') {
+				evidenceFilter.verified = true;
+			}
+			const evidenceCount = await Evidence.countDocuments(evidenceFilter);
+			if (evidenceCount === 0) {
+				throw new ApiError(
+					400,
+					effectiveVerification === 'official_record'
+						? 'সরকারি নথি (official_record) স্তরের জন্য যাচাইকৃত প্রমাণ প্রয়োজন।'
+						: 'প্রমাণ সংযুক্ত স্তরের জন্য অন্তত একটি প্রমাণ ফাইল প্রয়োজন।',
+					true,
+					true,
+					'EVIDENCE_REQUIRED',
+				);
+			}
+		}
+
+		let piiOverride:
+			| { reason: string; fields: string[]; labels: string[] }
+			| undefined;
 		if (newStatus === 'published') {
+			if (piiAttested !== true) {
+				throw new ApiError(
+					400,
+					'প্রকাশের আগে ব্যক্তিগত তথ্য যাচাইয়ের নিশ্চয়তা (piiAttested) দিতে হবে।',
+					[{ field: 'piiAttested', message: 'নিশ্চয়তা আবশ্যক' }],
+					true,
+					'PII_ATTESTATION_REQUIRED',
+				);
+			}
 			if (
 				!(publicTitle || title) ||
-				!publicSummary ||
+				!(publicSummary || summary) ||
 				!publicNarrative ||
 				!verificationLevel ||
 				!redactionNotes
-			)
+			) {
 				throw new ApiError(
 					400,
 					'প্রকাশের আগে শিরোনাম, সারসংক্ষেপ, নিরাপদ বিবরণ, যাচাইয়ের স্তর ও রিডাকশন নোট দিন।',
+					true,
+					true,
+					'VALIDATION_ERROR',
 				);
+			}
+			const publicFields: Array<[string, string | undefined]> = [
+				['title', publicTitle || title],
+				['summary', publicSummary || summary],
+				['narrative', publicNarrative],
+				['institutionName', report.institutionName],
+				['officeName', report.officeName],
+				['accusedName', report.accusedName],
+				['accusedDesignation', report.accusedDesignation],
+				['serviceName', report.serviceName],
+				['referenceNumber', report.referenceNumber],
+			];
+			const blockingFindings = publicFields.flatMap(([field, value]) =>
+				detectPii(value)
+					.filter((finding) => finding.severity === 'high')
+					.map((finding) => ({ field, label: finding.label })),
+			);
+			if (blockingFindings.length > 0) {
+				const overrideAllowed =
+					user.role === 'Admin' && Boolean(piiOverrideReason);
+				if (!overrideAllowed) {
+					const details = [
+						...new Map(
+							blockingFindings.map((finding) => [
+								`${finding.field}:${finding.label}`,
+								{ field: finding.field, labels: [finding.label] },
+							]),
+						).values(),
+					];
+					throw new ApiError(
+						400,
+						'প্রকাশযোগ্য লেখায় ব্যক্তিগত তথ্য (PII) পাওয়া গেছে। রিডাক্ট করে আবার চেষ্টা করুন।',
+						details,
+						true,
+						'PII_BLOCKED',
+					);
+				}
+				piiOverride = {
+					reason: piiOverrideReason as string,
+					fields: [...new Set(blockingFindings.map((f) => f.field))],
+					labels: [...new Set(blockingFindings.map((f) => f.label))],
+				};
+			}
 			if (!report.rawNarrative) report.rawNarrative = report.narrative;
 			report.narrative = publicNarrative;
-			report.piiFindings = summarisePii(detectPii(publicNarrative));
+			report.piiFindings = summarisePii(
+				publicFields.flatMap(([, value]) => detectPii(value)),
+			);
 		}
+
+		const previousInstitutionId = report.institutionId;
+		if (linkInstitutionId === null) {
+			report.institutionId = undefined;
+		} else if (linkInstitutionId || linkInstitutionSlug) {
+			const resolved = await resolveInstitutionId({
+				institutionId: linkInstitutionId,
+				institutionSlug: linkInstitutionSlug,
+			});
+			if (!resolved) {
+				throw new ApiError(
+					400,
+					'নির্বাচিত প্রতিষ্ঠান পাওয়া যায়নি।',
+					true,
+					true,
+					'VALIDATION_ERROR',
+				);
+			}
+			report.institutionId = resolved;
+		} else if (!report.institutionId) {
+			report.institutionId = await resolveInstitutionId({
+				institutionName: report.institutionName,
+				institutionNameUnknown: report.institutionNameUnknown,
+			});
+		}
+
 		report.status = newStatus;
-
-		if (verificationLevel) {
-			report.verificationLevel = verificationLevel;
+		if (newStatus !== oldStatus) {
+			recordStatusEvent(report, newStatus, {
+				source: 'moderation',
+				actorId: user.id,
+			});
 		}
-
-		if (publicTitle || title) {
-			report.title = publicTitle || title;
-		}
-
-		if (publicSummary || summary) {
-			report.summary = publicSummary || summary;
-		}
-
-		if (redactionNotes) {
-			report.redactionNotes = redactionNotes;
-		}
-
+		if (verificationLevel) report.verificationLevel = verificationLevel;
+		if (publicTitle || title) report.title = publicTitle || title;
+		if (publicSummary || summary) report.summary = publicSummary || summary;
+		if (redactionNotes) report.redactionNotes = redactionNotes;
 		if (moderatorNote) {
 			report.moderatorNote = moderatorNote;
-			if (!report.moderatorNotes) {
-				report.moderatorNotes = [];
-			}
+			report.moderatorNotes = report.moderatorNotes || [];
 			report.moderatorNotes.push({
-				author: authReq.user!.id as any,
+				author: new Types.ObjectId(user.id),
 				body: moderatorNote,
 				at: new Date(),
 			});
 		}
-
-		if (newStatus === 'published' && !report.publishedAt) {
+		if (newStatus === 'published') {
 			report.publishedAt = new Date();
-			report.reviewedBy = authReq.user!.id as any;
+			report.reviewedBy = new Types.ObjectId(user.id);
 		}
 
 		try {
 			await report.save();
 		} catch (error) {
-			if (error instanceof MongooseError.VersionError)
+			if (error instanceof MongooseError.VersionError) {
 				throw new ApiError(
 					409,
 					'অন্য কেউ নথিটি হালনাগাদ করেছেন। পৃষ্ঠা রিফ্রেশ করুন।',
+					true,
+					true,
+					'CONFLICT',
 				);
+			}
 			throw error;
 		}
 
-		// Audit log
-		await AuditLog.create({
-			userId: authReq.user!.id,
+		await writeAuditLog({
+			userId: user.id,
 			action: decision
 				? `report:moderate:${decision}`
 				: 'report:status_change',
@@ -703,21 +1044,40 @@ export const updateReportStatus = async (
 				to: newStatus,
 				decision,
 				verificationLevel,
-				publicTitle: publicTitle || title,
-				moderatorNote,
-				redactionNotes,
+				...(newStatus === 'published'
+					? {
+							piiAttestation: {
+								attested: true,
+								attestedBy: user.id,
+								attestedAt: new Date().toISOString(),
+							},
+						}
+					: {}),
+				...(piiOverride ? { piiOverride } : {}),
 			},
 			ipAddress: req.ip,
 			userAgent: req.get('user-agent'),
 		});
 
-		// Transform response
-		const reportData = report.toObject();
+		await recomputeInstitutionCounts(previousInstitutionId);
+		await recomputeInstitutionCounts(report.institutionId);
+		await recomputePersonCountsForAccusedName(report.accusedName);
+		const notification =
+			newStatus !== oldStatus
+				? await notifyReportStatusChange({
+						caseId: report.caseId,
+						from: oldStatus,
+						to: newStatus,
+					})
+				: { status: 'skipped_no_recipient' as const };
+
 		res.json({
 			success: true,
 			data: {
-				...reportData,
-				id: reportData._id.toString(),
+				...transformReport(report.toObject() as ReportLike, {
+					internal: true,
+				}),
+				notification: notification.status,
 			},
 		});
 	} catch (err) {
@@ -725,58 +1085,98 @@ export const updateReportStatus = async (
 	}
 };
 
-/**
- * Assign a report to an admin-selected moderator
- */
+const assignSchema = z
+	.object({
+		moderatorId: z
+			.union([z.string().trim().max(40), z.null()])
+			.optional(),
+		autoAssign: z.boolean().optional(),
+	})
+	.strict()
+	.refine(
+		(value) => value.moderatorId !== undefined || value.autoAssign === true,
+		{ message: 'একজন মডারেটর নির্বাচন করুন' },
+	);
+
+/** Assign a report to a moderator (Admin only; published reports included). */
 export const assignReport = async (
 	req: Request,
 	res: Response,
 	next: NextFunction,
-) => {
+): Promise<void> => {
 	try {
 		const { id } = req.params;
-		const authReq = req as AuthRequest;
+		const user = (req as AuthRequest).user!;
+		if (!Types.ObjectId.isValid(String(id))) throw notFound();
+		const parsed = assignSchema.safeParse(req.body);
+		if (!parsed.success) throw validationError(parsed.error);
 
 		const report = await Report.findById(id);
-		if (!report) {
-			throw new ApiError(
-				Constants.HTTP_STATUS.NOT_FOUND,
-				'Report not found',
-			);
-		}
-
-		if (authReq.user?.role !== 'Admin')
+		if (!report) throw notFound();
+		if (user.role !== 'Admin') {
 			throw new ApiError(
 				403,
 				'শুধু অ্যাডমিন মডারেটর নির্বাচন করতে পারবেন।',
+				true,
+				true,
+				'FORBIDDEN',
 			);
-		assertActiveReport(report);
-		const moderatorId = req.body.moderatorId;
+		}
+		if (TERMINAL_REPORT_STATUSES.includes(report.status)) {
+			throw new ApiError(
+				409,
+				'শেষ হয়ে যাওয়া নথিতে মডারেটর দেওয়া যাবে না।',
+				true,
+				true,
+				'REPORT_NOT_ACTIVE',
+			);
+		}
+
+		const { moderatorId } = parsed.data;
 		let moderator: { _id: Types.ObjectId | string; name: string } | null =
 			null;
 		let assignmentMethod = 'manual';
 
-		if (moderatorId === 'auto' || req.body.autoAssign === true) {
+		if (moderatorId === 'auto' || parsed.data.autoAssign === true) {
 			const nextMod = await getNextRoundRobinModerator();
-			if (!nextMod)
-				throw new ApiError(400, 'কোনো Moderator পাওয়া যায়নি।');
+			if (!nextMod) {
+				throw new ApiError(
+					400,
+					'কোনো সক্রিয় Moderator পাওয়া যায়নি।',
+					true,
+					true,
+					'VALIDATION_ERROR',
+				);
+			}
 			moderator = { _id: nextMod.id, name: nextMod.name };
 			assignmentMethod = 'round_robin';
 		} else if (moderatorId === null || moderatorId === '') {
 			moderator = null;
+			assignmentMethod = 'unassign';
 		} else {
-			if (
-				typeof moderatorId !== 'string' ||
-				!Types.ObjectId.isValid(moderatorId)
-			) {
-				throw new ApiError(400, 'একজন মডারেটর নির্বাচন করুন।');
+			if (!moderatorId || !Types.ObjectId.isValid(moderatorId)) {
+				throw new ApiError(
+					400,
+					'একজন মডারেটর নির্বাচন করুন।',
+					true,
+					true,
+					'VALIDATION_ERROR',
+				);
 			}
 			const found = await User.findOne({
 				_id: moderatorId,
 				role: 'Moderator',
+				isActive: { $ne: false },
 			}).select('name');
-			if (!found)
-				throw new ApiError(400, 'নির্বাচিত মডারেটর পাওয়া যায়নি।');
+			if (!found) {
+				throw new ApiError(
+					400,
+					'নির্বাচিত সক্রিয় মডারেটর পাওয়া যায়নি।',
+					true,
+					true,
+					'VALIDATION_ERROR',
+				);
+			}
 			moderator = { _id: found._id, name: found.name };
 		}
 
@@ -787,17 +1187,20 @@ export const assignReport = async (
 		try {
 			await report.save();
 		} catch (error) {
-			if (error instanceof MongooseError.VersionError)
+			if (error instanceof MongooseError.VersionError) {
 				throw new ApiError(
 					409,
 					'অন্য কেউ নথিটি হালনাগাদ করেছেন। পৃষ্ঠা রিফ্রেশ করুন।',
+					true,
+					true,
+					'CONFLICT',
 				);
+			}
 			throw error;
 		}
 
-		// Audit log
-		await AuditLog.create({
-			userId: authReq.user!.id,
+		await writeAuditLog({
+			userId: user.id,
 			action: 'report:assign',
 			targetType: 'report',
 			targetId: report._id.toString(),
@@ -824,198 +1227,148 @@ export const assignReport = async (
 	}
 };
 
+const redactSchema = z
+	.object({
+		narrative: z.string().trim().min(10).max(20000),
+		redactionNotes: z.string().trim().max(2000).optional(),
+		expectedUpdatedAt: z.string().datetime().optional(),
+	})
+	.strict();
+
 /**
- * Redact PII from narrative (ADMIN only)
+ * Redact PII from the narrative (assigned Moderator or Admin).
+ * Active reports and already-published reports (privacy leak found
+ * after publication) can be redacted; a published report stays
+ * published only if the redacted text carries no high-severity PII.
+ * The response never contains rawNarrative or other internal fields.
  */
 export const redactReport = async (
 	req: Request,
 	res: Response,
 	next: NextFunction,
-) => {
+): Promise<void> => {
 	try {
 		const { id } = req.params;
-		const authReq = req as AuthRequest;
-		const { narrative } = req.body;
+		const user = (req as AuthRequest).user!;
+		if (!Types.ObjectId.isValid(String(id))) throw notFound();
+		const parsed = redactSchema.safeParse(req.body);
+		if (!parsed.success) throw validationError(parsed.error);
+		const { narrative, redactionNotes, expectedUpdatedAt } = parsed.data;
 
-		if (!narrative || typeof narrative !== 'string') {
+		const report = await Report.findById(id).select('+rawNarrative');
+		if (!report) throw notFound();
+		assertReviewAccess(report, user);
+		if (
+			!ACTIVE_REPORT_STATUSES.includes(report.status) &&
+			report.status !== 'published'
+		) {
 			throw new ApiError(
-				Constants.HTTP_STATUS.BAD_REQUEST,
-				'Narrative required',
+				409,
+				'এই নথির পর্যালোচনা শেষ হয়েছে। রিডাক্ট করা যাবে না।',
+				true,
+				true,
+				'REPORT_NOT_ACTIVE',
+			);
+		}
+		if (
+			expectedUpdatedAt &&
+			new Date(expectedUpdatedAt).getTime() !== report.updatedAt.getTime()
+		) {
+			throw new ApiError(
+				409,
+				'নথিটি ইতিমধ্যে বদলেছে। পৃষ্ঠা রিফ্রেশ করে আবার দেখুন।',
+				true,
+				true,
+				'CONFLICT',
 			);
 		}
 
-		const report = await Report.findById(id);
-		if (!report) {
+		const otherPublicFields = [
+			report.title,
+			report.summary,
+			report.institutionName,
+			report.officeName,
+			report.accusedName,
+			report.accusedDesignation,
+			report.serviceName,
+			report.referenceNumber,
+		];
+		const findingsAfter = [
+			...detectPii(narrative),
+			...otherPublicFields.flatMap((field) => detectPii(field)),
+		];
+		if (
+			report.status === 'published' &&
+			findingsAfter.some((finding) => finding.severity === 'high')
+		) {
 			throw new ApiError(
-				Constants.HTTP_STATUS.NOT_FOUND,
-				'Report not found',
+				400,
+				'প্রকাশিত লেখায় এখনো ব্যক্তিগত তথ্য (PII) আছে। সম্পূর্ণ রিডাক্ট করুন অথবা নথিটি সরান।',
+				[
+					{
+						field: 'narrative',
+						labels: [
+							...new Set(
+								findingsAfter
+									.filter((finding) => finding.severity === 'high')
+									.map((finding) => finding.label),
+							),
+						],
+					},
+				],
+				true,
+				'PII_BLOCKED',
 			);
 		}
 
-		assertReviewAccess(report, authReq.user!);
-		assertActiveReport(report);
 		const oldNarrative = report.narrative;
+		const piiFoundBefore = detectPii(oldNarrative).length;
 		if (!report.rawNarrative) report.rawNarrative = oldNarrative;
 		report.narrative = narrative;
-
-		// Re-detect PII after redaction
-		const piiFindings = detectPii(narrative);
-		report.piiFindings = summarisePii(piiFindings);
+		if (redactionNotes) report.redactionNotes = redactionNotes;
+		report.piiFindings = summarisePii(findingsAfter);
 
 		try {
 			await report.save();
 		} catch (error) {
-			if (error instanceof MongooseError.VersionError)
+			if (error instanceof MongooseError.VersionError) {
 				throw new ApiError(
 					409,
 					'অন্য কেউ নথিটি হালনাগাদ করেছেন। পৃষ্ঠা রিফ্রেশ করুন।',
+					true,
+					true,
+					'CONFLICT',
 				);
+			}
 			throw error;
 		}
 
-		// Audit log
-		await AuditLog.create({
-			userId: authReq.user!.id,
+		await writeAuditLog({
+			userId: user.id,
 			action: 'report:redact',
 			targetType: 'report',
 			targetId: report._id.toString(),
 			details: {
 				oldNarrativeLength: oldNarrative.length,
 				newNarrativeLength: narrative.length,
-				piiFoundBefore: report.piiFindings.length,
-				piiFoundAfter: piiFindings.length,
+				piiFoundBefore,
+				piiFoundAfter: findingsAfter.length,
+				redactionNotesRecorded: Boolean(redactionNotes),
 			},
 			ipAddress: req.ip,
 			userAgent: req.get('user-agent'),
 		});
 
-		// Transform response
-		const reportData = report.toObject();
 		res.json({
+			success: true,
 			data: {
-				...reportData,
-				id: reportData._id.toString(),
+				id: report._id.toString(),
+				caseId: report.caseId,
+				status: report.status,
+				narrative: report.narrative,
+				piiFindings: report.piiFindings,
+				updatedAt: report.updatedAt.toISOString(),
 			},
-		});
-	} catch (err) {
-		next(err);
-	}
-};
-
-/**
- * Get report by ID (ADMIN/MODERATOR for moderation)
- */
-export const getReportById = async (
-	req: Request,
-	res: Response,
-	next: NextFunction,
-) => {
-	try {
-		const rawId = req.params.id;
-		const id = Array.isArray(rawId) ? rawId[0] : String(rawId ?? '');
-		const authReq = req as AuthRequest;
-		const isStaff = !!authReq.user;
-
-		let query: Record<string, any>;
-		if (Types.ObjectId.isValid(id)) {
-			query = { $or: [{ _id: id }, { caseId: id }] };
-		} else {
-			const decodedId = decodeURIComponent(id);
-			query = {
-				$or: [
-					{ caseId: id },
-					{ caseId: decodedId },
-					{
-						caseId: {
-							$regex: new RegExp(
-								`^${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
-								'i',
-							),
-						},
-					},
-				],
-			};
-		}
-
-		if (!isStaff) {
-			query.status = 'published';
-		}
-
-		const report = await Report.findOne(query)
-			.populate('institutionId', 'slug nameBn category')
-			.populate(
-				isStaff
-					? [
-							{ path: 'assignedTo', select: 'name' },
-							{ path: 'moderatorNotes.author', select: 'name' },
-						]
-					: [],
-			)
-			.select(
-				isStaff
-					? '+rawNarrative'
-					: '-piiFindings -reviewedBy -secretToken -rawNarrative -moderatorNote -moderatorNotes -redactionNotes -assignedTo',
-			)
-			.lean();
-
-		if (!report) {
-			throw new ApiError(
-				Constants.HTTP_STATUS.NOT_FOUND,
-				'Report not found',
-			);
-		}
-
-		const transformedReport = transformReportToPublic(report);
-		if (isStaff) {
-			const staff = report as unknown as {
-				assignedTo?: { _id: unknown; name?: string };
-				moderatorNotes?: Array<{
-					_id?: unknown;
-					author?: { name?: string };
-					body: string;
-					at: Date;
-				}>;
-			};
-			transformedReport.rawNarrative =
-				report.rawNarrative || report.narrative || '';
-			transformedReport.assignedTo = staff.assignedTo
-				? {
-						id: String(staff.assignedTo._id),
-						name: staff.assignedTo.name || 'মডারেটর',
-					}
-				: undefined;
-			transformedReport.moderatorNotes = (staff.moderatorNotes || []).map(
-				(note, index) => ({
-					id: String(note._id || index),
-					author: note.author?.name || 'মডারেটর',
-					body: note.body,
-					at: note.at,
-				}),
-			);
-			transformedReport.accused =
-				report.accusedName || report.accusedDesignation
-					? [
-							{
-								nameSubmitted: report.accusedName,
-								designationSubmitted: report.accusedDesignation,
-							},
-						]
-					: [];
-			const evidence = await Evidence.find({ reportId: report._id })
-				.sort({ createdAt: -1 })
-				.lean();
-			transformedReport.evidence = evidence.map((item) => ({
-				id: String(item._id),
-				title: item.originalFilename || 'সংযুক্ত প্রমাণ',
-				type: item.type,
-				visibility: 'private',
-				reviewPath: item.url,
-				detail: Math.ceil(item.fileSize / 1024) + ' KB',
-			}));
-		}
-
-		res.json({
-			data: transformedReport,
 		});
 	} catch (err) {
 		next(err);

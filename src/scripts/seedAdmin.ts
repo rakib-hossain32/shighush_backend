@@ -1,39 +1,62 @@
 import mongoose from 'mongoose';
 import dotenv from 'dotenv';
-import User from '../models/user.model'; // Adjust path based on execution location
+import User from '../models/user.model';
+import {
+	assertSeedEnvironmentAllowed,
+	requireSeedAdmin,
+} from './seedGuard';
 
-// Load env vars
 dotenv.config();
 
+/**
+ * Bootstrap the first Admin from environment variables:
+ *   SEED_ADMIN_EMAIL, SEED_ADMIN_PASSWORD (strong), SEED_ADMIN_NAME (optional)
+ * There is no default credential and the password is never printed.
+ * In production, ALLOW_PRODUCTION_SEED=true is also required.
+ */
 const seedAdmin = async () => {
 	try {
-		await mongoose.connect(process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/shighush');
-		console.log('MongoDB Connected for seeding');
+		assertSeedEnvironmentAllowed();
+		const account = requireSeedAdmin();
 
-		// Check if any admin exists
-		const adminExists = await User.findOne({ role: 'Admin' });
-		
+		await mongoose.connect(
+			process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/shighush',
+		);
+		console.log('MongoDB connected for admin bootstrap');
+
+		const adminExists = await User.findOne({ role: 'Admin' })
+			.select('_id')
+			.lean();
 		if (adminExists) {
-			console.log('An Admin user already exists. Seeding skipped.');
+			console.log('An Admin user already exists. Bootstrap skipped.');
+			await mongoose.disconnect();
 			process.exit(0);
 		}
 
-		// Create default admin
-		const admin = new User({
-			name: 'Super Admin',
-			email: 'admin@shighush.org',
-			password: 'password123', // Remember to change this after first login
+		const emailTaken = await User.findOne({ email: account.email })
+			.select('_id')
+			.lean();
+		if (emailTaken) {
+			throw new Error(
+				'SEED_ADMIN_EMAIL is already used by an existing account.',
+			);
+		}
+
+		await User.create({
+			name: account.name,
+			email: account.email,
+			password: account.password,
 			role: 'Admin',
 		});
+		console.log(`Admin user created: ${account.email}`);
 
-		await admin.save();
-		console.log('Default Admin user created successfully.');
-		console.log('Email: admin@shighush.org');
-		console.log('Password: password123');
-
+		await mongoose.disconnect();
 		process.exit(0);
 	} catch (error) {
-		console.error('Error seeding admin user:', error);
+		console.error(
+			'Error bootstrapping admin user:',
+			error instanceof Error ? error.message : error,
+		);
 		process.exit(1);
 	}
 };

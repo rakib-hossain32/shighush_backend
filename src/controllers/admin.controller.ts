@@ -1,21 +1,49 @@
 import { Request, Response, NextFunction } from 'express';
-import { z } from 'zod';
 import User from '@/models/user.model';
 import AuditLog from '@/models/auditLog.model';
+import { writeAuditLog } from '@/services/audit.service';
+import { moderatorReadScope } from '@/utils/moderationPolicy';
+import { z } from 'zod';
 import Report from '@/models/report.model';
 import { Constants } from '@/config/constants';
 import ApiError from '@/utils/ApiError';
 import { AuthRequest } from '@/middlewares/auth.middleware';
+import { Types } from 'mongoose';
+import {
+	createUserSchema,
+	updateUserRoleSchema,
+} from '@/validation/user.validation';
+import {
+	paginationMeta,
+	parsePagination,
+	stringQueryParam,
+} from '@/utils/pagination';
 
 /**
- * Get dashboard overview stats (ADMIN/MODERATOR)
+ * Dashboard overview stats (stats:read).
+ * Admin sees platform totals; a Moderator sees only their scope
+ * (assigned + unassigned + published). Metrics include `pending`
+ * (same queue count as `queue`) for the frontend overview cards.
  */
 export const getDashboardStats = async (
-	_req: Request,
+	req: Request,
 	res: Response,
 	next: NextFunction,
-) => {
+): Promise<void> => {
 	try {
+		const user = (req as AuthRequest).user!;
+		const scope: Record<string, unknown> =
+			user.role === 'Moderator' ? moderatorReadScope(user) : {};
+		const queueStatuses = [
+			'received',
+			'submitted',
+			'needs_info',
+			'under_review',
+			'awaiting_redaction',
+		];
+		const startOfToday = new Date();
+		startOfToday.setHours(0, 0, 0, 0);
+
 		const [
 			totalReports,
 			awaitingReview,
@@ -23,26 +51,29 @@ export const getDashboardStats = async (
 			piiAlertsReports,
 			todayReports,
 		] = await Promise.all([
-			Report.countDocuments(),
-			Report.countDocuments({ status: { $in: ['received', 'submitted', 'needs_info', 'under_review'] } }),
-			Report.countDocuments({ status: { $in: ['published', 'resolved'] } }),
-			// Get actual reports with PII findings, not just count
+			Report.countDocuments(scope),
+			Report.countDocuments({ ...scope, status: { $in: queueStatuses } }),
+			Report.countDocuments({
+				...scope,
+				status: { $in: ['published', 'resolved'] },
+			}),
 			Report.find({
+				...scope,
 				piiFindings: { $exists: true, $ne: [] },
-				status: { $in: ['received', 'submitted', 'needs_info', 'under_review'] },
+				status: { $in: queueStatuses },
 			})
 				.populate('institutionId', 'nameBn slug')
 				.sort({ createdAt: -1 })
 				.limit(10)
 				.lean(),
 			Report.countDocuments({
-				createdAt: {
-					$gte: new Date(new Date().setHours(0, 0, 0, 0)),
-				},
+				...scope,
+				createdAt: { $gte: startOfToday },
 			}),
 		]);
 
 		res.json({
+			success: true,
 			data: {
 				metrics: [
 					{ key: 'total', label: 'মোট রিপোর্ট', value: totalReports },
@@ -51,59 +82,54 @@ export const getDashboardStats = async (
 						label: 'রিভিউ প্রয়োজন',
 						value: awaitingReview,
 					},
+					{
+						key: 'pending',
+						label: 'অপেক্ষমাণ',
+						value: awaitingReview,
+					},
 					{ key: 'published', label: 'প্রকাশিত', value: published },
 					{ key: 'today', label: 'আজকের', value: todayReports },
 				],
-				piiAlerts: piiAlertsReports.map((report: any) => {
-					// Safely extract institution data
-					const institutionData =
+				piiAlerts: piiAlertsReports.map((report) => {
+					const institution =
 						report.institutionId &&
-						typeof report.institutionId === 'object'
-							? {
-									id:
-										report.institutionId._id?.toString() ||
-										'',
-									nameBn:
-										report.institutionId.nameBn ||
-										report.institutionName ||
-										'অজানা প্রতিষ্ঠান',
-									slug: report.institutionId.slug || '',
-								}
-							: {
-									id: '',
-									nameBn:
-										report.institutionName ||
-										'অজানা প্রতিষ্ঠান',
-									slug: '',
-								};
-
+						typeof report.institutionId === 'object' &&
+						'nameBn' in report.institutionId
+							? (report.institutionId as unknown as {
+									_id?: unknown;
+									nameBn?: string;
+									slug?: string;
+								})
+							: undefined;
 					return {
 						id: report._id.toString(),
 						publicId: report.caseId || '',
 						title:
+							report.title ||
 							report.narrative?.substring(0, 100) ||
 							'শিরোনাম নেই',
-						summary: report.narrative?.substring(0, 200) || '',
+						summary: report.summary || '',
 						category: report.category || 'other',
 						status: report.status || 'received',
-						institution: institutionData,
-						location: {
-							area: report.area || '',
+						institution: {
+							id: institution?._id ? String(institution._id) : '',
+							nameBn:
+								institution?.nameBn ||
+								report.institutionName ||
+								'অজানা প্রতিষ্ঠান',
+							slug: institution?.slug || '',
 						},
+						location: { area: report.area || '' },
 						piiFindings: report.piiFindings || [],
 						submittedAt:
-							report.createdAt?.toISOString() ||
+							report.createdAt?.toISOString() ??
 							new Date().toISOString(),
 						verificationLevel:
 							report.verificationLevel || 'unverified',
-						rawNarrative: report.narrative || '',
-						moderatorNotes: [],
-						evidence: [],
-						slug: '',
-						narrative: report.narrative || '',
+						slug: report.caseId || '',
 						publishedAt: report.publishedAt?.toISOString() || '',
 						updatedAt:
-							report.updatedAt?.toISOString() ||
+							report.updatedAt?.toISOString() ??
 							new Date().toISOString(),
 					};
 				}),
@@ -123,15 +149,16 @@ export const listUsers = async (
 	next: NextFunction,
 ) => {
 	try {
-		const page = parseInt(req.query.page as string) || 1;
-		const limit = parseInt(req.query.limit as string) || 20;
-		const skip = (page - 1) * limit;
+		const { page, limit, skip } = parsePagination(req);
 
-		const filters: any = {};
-
-		if (req.query.role) {
-			filters.role = req.query.role;
+		const filters: Record<string, unknown> = {};
+		const role = stringQueryParam(req, 'role', 20);
+		if (role === 'Admin' || role === 'Moderator') {
+			filters.role = role;
 		}
+		const isActive = stringQueryParam(req, 'isActive', 10);
+		if (isActive === 'true') filters.isActive = { $ne: false };
+		if (isActive === 'false') filters.isActive = false;
 
 		const [users, total] = await Promise.all([
 			User.find(filters)
@@ -143,23 +170,21 @@ export const listUsers = async (
 			User.countDocuments(filters),
 		]);
 
-		// Transform users to ensure id field exists
-		const transformedUsers = users.map((user: any) => ({
-			...user,
+		const transformedUsers = users.map((user) => ({
 			id: user._id.toString(),
+			name: user.name,
+			email: user.email,
+			role: user.role,
+			isActive: user.isActive !== false,
 			createdAt: user.createdAt.toISOString(),
-			lastLoginAt: user.lastLoginAt?.toISOString(),
+			updatedAt: user.updatedAt?.toISOString(),
+			lastLoginAt: user.lastLoginAt?.toISOString() ?? null,
 		}));
 
-		// Return in ApiListResponse format
 		res.json({
+			success: true,
 			data: transformedUsers,
-			meta: {
-				page,
-				limit,
-				total,
-				totalPages: Math.ceil(total / limit),
-			},
+			meta: paginationMeta(page, limit, total),
 		});
 	} catch (err) {
 		next(err);
@@ -169,13 +194,6 @@ export const listUsers = async (
 /**
  * Create user (ADMIN only)
  */
-const createUserSchema = z.object({
-	name: z.string().min(2).max(100),
-	email: z.string().email(),
-	password: z.string().min(6),
-	role: z.enum(['Admin', 'Moderator']),
-});
-
 export const createUser = async (
 	req: Request,
 	res: Response,
@@ -188,24 +206,34 @@ export const createUser = async (
 		if (!result.success) {
 			throw new ApiError(
 				Constants.HTTP_STATUS.BAD_REQUEST,
-				'Invalid input',
-				result.error.errors,
+				'দেওয়া তথ্য সঠিক নয়।',
+				result.error.errors.map((e) => ({
+					field: e.path.join('.'),
+					message: e.message,
+				})),
+				true,
+				'VALIDATION_ERROR',
 			);
 		}
 
-		// Check if email already exists
-		const existing = await User.findOne({ email: result.data.email });
+		// Email is normalised by the schema (trim + lowercase); check for a
+		// duplicate before creating.
+		const existing = await User.findOne({ email: result.data.email })
+			.select('_id')
+			.lean();
 		if (existing) {
 			throw new ApiError(
 				Constants.HTTP_STATUS.CONFLICT,
-				'User with this email already exists',
+				'এই ইমেইল দিয়ে ইতিমধ্যে একটি অ্যাকাউন্ট আছে।',
+				true,
+				true,
+				'DUPLICATE_EMAIL',
 			);
 		}
 
 		const user = await User.create(result.data);
 
-		// Audit log
-		await AuditLog.create({
+		await writeAuditLog({
 			userId: authReq.user!.id,
 			action: 'user:create',
 			targetType: 'user',
@@ -215,14 +243,16 @@ export const createUser = async (
 			userAgent: req.get('user-agent'),
 		});
 
-		// Remove password from response
-		const userObj = user.toObject();
-		delete userObj.password;
-
 		res.status(Constants.HTTP_STATUS.CREATED).json({
+			success: true,
 			data: {
-				...userObj,
-				id: userObj._id.toString(),
+				id: user._id.toString(),
+				name: user.name,
+				email: user.email,
+				role: user.role,
+				isActive: user.isActive !== false,
+				createdAt: user.createdAt.toISOString(),
+				lastLoginAt: null,
 			},
 		});
 	} catch (err) {
@@ -241,30 +271,82 @@ export const updateUserRole = async (
 	try {
 		const authReq = req as AuthRequest;
 		const { id } = req.params;
-		const { role } = req.body;
-
-		if (!['Admin', 'Moderator'].includes(role)) {
+		if (!Types.ObjectId.isValid(String(id))) {
 			throw new ApiError(
-				Constants.HTTP_STATUS.BAD_REQUEST,
-				'Invalid role',
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'ব্যবহারকারী পাওয়া যায়নি।',
+				true,
+				true,
+				'NOT_FOUND',
 			);
 		}
+		const parsed = updateUserRoleSchema.safeParse(req.body);
+		if (!parsed.success) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'ভূমিকা Admin অথবা Moderator হতে হবে।',
+				parsed.error.errors.map((e) => ({
+					field: e.path.join('.'),
+					message: e.message,
+				})),
+				true,
+				'VALIDATION_ERROR',
+			);
+		}
+		const { role } = parsed.data;
 
+		// Lockout guards: an Admin cannot demote themselves, and the last
+		// remaining Admin cannot be demoted.
+		if (role !== 'Admin' && String(id) === authReq.user!.id) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'নিজের ভূমিকা নিজে পরিবর্তন করা যাবে না।',
+				true,
+				true,
+				'SELF_ROLE_CHANGE',
+			);
+		}
+		const target = await User.findById(id).select('role');
+		if (!target) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'ব্যবহারকারী পাওয়া যায়নি।',
+				true,
+				true,
+				'NOT_FOUND',
+			);
+		}
+		if (target.role === 'Admin' && role !== 'Admin') {
+			const adminCount = await User.countDocuments({ role: 'Admin' });
+			if (adminCount <= 1) {
+				throw new ApiError(
+					Constants.HTTP_STATUS.CONFLICT,
+					'শেষ অ্যাডমিনের ভূমিকা পরিবর্তন করা যাবে না।',
+					true,
+					true,
+					'LAST_ADMIN',
+				);
+			}
+		}
+
+		// Bump tokenVersion so tokens issued under the old role die now.
 		const user = await User.findByIdAndUpdate(
 			id,
-			{ role },
-			{ new: true },
+			{ role, $inc: { tokenVersion: 1 } },
+			{ new: true, runValidators: true },
 		).select('-password');
 
 		if (!user) {
 			throw new ApiError(
 				Constants.HTTP_STATUS.NOT_FOUND,
-				'User not found',
+				'ব্যবহারকারী পাওয়া যায়নি।',
+				true,
+				true,
+				'NOT_FOUND',
 			);
 		}
 
-		// Audit log
-		await AuditLog.create({
+		await writeAuditLog({
 			userId: authReq.user!.id,
 			action: 'user:role_change',
 			targetType: 'user',
@@ -274,11 +356,135 @@ export const updateUserRole = async (
 			userAgent: req.get('user-agent'),
 		});
 
-		const userObj = user.toObject();
 		res.json({
+			success: true,
 			data: {
-				...userObj,
-				id: userObj._id.toString(),
+				id: user._id.toString(),
+				name: user.name,
+				email: user.email,
+				role: user.role,
+				isActive: user.isActive !== false,
+				createdAt: user.createdAt.toISOString(),
+				lastLoginAt: user.lastLoginAt?.toISOString() ?? null,
+			},
+		});
+	} catch (err) {
+		next(err);
+	}
+};
+
+
+const updateUserActiveSchema = z.object({ isActive: z.boolean() }).strict();
+
+/**
+ * Activate/deactivate a staff account (Admin only). Deactivation bumps
+ * tokenVersion so live tokens die immediately. Guards: cannot deactivate
+ * yourself or the last active Admin.
+ */
+export const updateUserActive = async (
+	req: Request,
+	res: Response,
+	next: NextFunction,
+): Promise<void> => {
+	try {
+		const authReq = req as AuthRequest;
+		const { id } = req.params;
+		if (!Types.ObjectId.isValid(String(id))) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'ব্যবহারকারী পাওয়া যায়নি।',
+				true,
+				true,
+				'NOT_FOUND',
+			);
+		}
+		const parsed = updateUserActiveSchema.safeParse(req.body);
+		if (!parsed.success) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'isActive মানটি true অথবা false হতে হবে।',
+				parsed.error.errors.map((e) => ({
+					field: e.path.join('.'),
+					message: e.message,
+				})),
+				true,
+				'VALIDATION_ERROR',
+			);
+		}
+		const { isActive } = parsed.data;
+
+		if (!isActive && String(id) === authReq.user!.id) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'নিজের অ্যাকাউন্ট নিজে নিষ্ক্রিয় করা যাবে না।',
+				true,
+				true,
+				'SELF_DEACTIVATE',
+			);
+		}
+		const target = await User.findById(id).select('role isActive');
+		if (!target) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'ব্যবহারকারী পাওয়া যায়নি।',
+				true,
+				true,
+				'NOT_FOUND',
+			);
+		}
+		if (!isActive && target.role === 'Admin' && target.isActive !== false) {
+			const activeAdmins = await User.countDocuments({
+				role: 'Admin',
+				isActive: { $ne: false },
+			});
+			if (activeAdmins <= 1) {
+				throw new ApiError(
+					Constants.HTTP_STATUS.CONFLICT,
+					'শেষ সক্রিয় অ্যাডমিনকে নিষ্ক্রিয় করা যাবে না।',
+					true,
+					true,
+					'LAST_ADMIN',
+				);
+			}
+		}
+
+		const user = await User.findByIdAndUpdate(
+			id,
+			isActive
+				? { isActive }
+				: { isActive, $inc: { tokenVersion: 1 } },
+			{ new: true, runValidators: true },
+		).select('-password');
+		if (!user) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.NOT_FOUND,
+				'ব্যবহারকারী পাওয়া যায়নি।',
+				true,
+				true,
+				'NOT_FOUND',
+			);
+		}
+
+		await writeAuditLog({
+			userId: authReq.user!.id,
+			action: isActive ? 'user:activate' : 'user:deactivate',
+			targetType: 'user',
+			targetId: user._id.toString(),
+			details: { isActive },
+			ipAddress: req.ip,
+			userAgent: req.get('user-agent'),
+		});
+
+		res.json({
+			success: true,
+			data: {
+				id: user._id.toString(),
+				name: user.name,
+				email: user.email,
+				role: user.role,
+				isActive: user.isActive !== false,
+				createdAt: user.createdAt.toISOString(),
+				lastLoginAt: user.lastLoginAt?.toISOString() ?? null,
 			},
 		});
 	} catch (err) {
@@ -295,22 +501,29 @@ export const listAuditLogs = async (
 	next: NextFunction,
 ) => {
 	try {
-		const page = parseInt(req.query.page as string) || 1;
-		const limit = parseInt(req.query.limit as string) || 50;
-		const skip = (page - 1) * limit;
+		const { page, limit, skip } = parsePagination(req, 50);
 
-		const filters: any = {};
-
-		if (req.query.userId) {
-			filters.userId = req.query.userId;
+		const filters: Record<string, unknown> = {};
+		const userId = stringQueryParam(req, 'userId', 64);
+		if (userId && Types.ObjectId.isValid(userId)) {
+			filters.userId = userId;
 		}
-
-		if (req.query.action) {
-			filters.action = req.query.action;
-		}
-
-		if (req.query.targetType) {
-			filters.targetType = req.query.targetType;
+		const action = stringQueryParam(req, 'action', 100);
+		if (action) filters.action = action;
+		const targetType = stringQueryParam(req, 'targetType', 30);
+		if (
+			targetType &&
+			[
+				'report',
+				'user',
+				'institution',
+				'appeal',
+				'flag',
+				'person',
+				'evidence',
+			].includes(targetType)
+		) {
+			filters.targetType = targetType;
 		}
 
 		const [logs, total] = await Promise.all([
@@ -323,8 +536,9 @@ export const listAuditLogs = async (
 			AuditLog.countDocuments(filters),
 		]);
 
-		function getAuditSummary(action: string, details: any): string {
-			if (!details) return action;
+		function getAuditSummary(action: string, rawDetails: unknown): string {
+			const details = (rawDetails ?? {}) as Record<string, unknown>;
+			if (!rawDetails) return action;
 			if (action.includes('publish') || (action.includes('status') && details.to === 'published')) {
 				return `নথি প্রকাশ করা হয়েছে ${details.verificationLevel ? `(যাচাই স্তর: ${details.verificationLevel})` : ''}`;
 			}
@@ -349,18 +563,31 @@ export const listAuditLogs = async (
 			if (action.includes('role')) {
 				return `স্টাফের ভূমিকা পরিবর্তন: ${details.role === 'Admin' ? 'অ্যাডমিন' : 'মডারেটর'}`;
 			}
-			return typeof details === 'string' ? details : JSON.stringify(details);
+			return typeof rawDetails === 'string' ? rawDetails : action;
 		}
 
 		// Transform logs to ensure proper structure
-		const transformedLogs = logs.map((log: any) => {
+		const transformedLogs = logs.map((log) => {
 			const normalizedAction = log.action ? log.action.replace(':', '.') : 'unknown';
 			return {
 				id: log._id.toString(),
 				actor: {
-					id: log.userId?._id?.toString() || '',
-					name: log.userId?.name || 'অ্যাডমিন',
-					role: log.userId?.role || 'Moderator',
+					id:
+						log.userId && typeof log.userId === 'object'
+							? String(
+									(log.userId as unknown as { _id?: unknown })._id ?? '',
+								)
+							: '',
+					name:
+						log.userId && typeof log.userId === 'object'
+							? ((log.userId as unknown as { name?: string }).name ??
+								'অ্যাডমিন')
+							: 'অ্যাডমিন',
+					role:
+						log.userId && typeof log.userId === 'object'
+							? ((log.userId as unknown as { role?: string }).role ??
+								'Moderator')
+							: 'Moderator',
 				},
 				action: normalizedAction,
 				target: {
@@ -372,15 +599,10 @@ export const listAuditLogs = async (
 			};
 		});
 
-		// Return in ApiListResponse format
 		res.json({
+			success: true,
 			data: transformedLogs,
-			meta: {
-				page,
-				limit,
-				total,
-				totalPages: Math.ceil(total / limit),
-			},
+			meta: paginationMeta(page, limit, total),
 		});
 	} catch (err) {
 		next(err);

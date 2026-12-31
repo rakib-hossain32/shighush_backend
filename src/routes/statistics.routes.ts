@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import { getStatistics } from '@/controllers/statistics.controller';
+import { optionalAuth } from '@/middlewares/auth.middleware';
 
 const router = Router();
 
-// Public route - get statistics overview
-router.get('/', getStatistics);
+// Public: published aggregates only. Authenticated staff may additionally
+// request ?scope=all (enforced in the controller).
+router.get('/', optionalAuth, getStatistics);
 
 export default router;

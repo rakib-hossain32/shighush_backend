@@ -1,9 +1,10 @@
-﻿import { z } from 'zod';
+import { z } from 'zod';
 
 /**
  * Backend-side report submission schema.
  *
- * Intentionally mirrors the frontend eportSubmitSchema from
+ * Intentionally mirrors the frontend 
+eportSubmitSchema from
  * shighush/lib/domain/schemas.ts — minus the consent fields
  * (truthAcknowledged, policyAcknowledged, contactReason) and
  * institutionSlug, which are either UI-only or set server-side.
@@ -23,14 +24,14 @@ const REPORT_CATEGORIES = [
 	'other',
 ] as const;
 
-const DATE_PRECISIONS = ['exact', 'approximate', 'month', 'year'] as const;
+const DATE_PRECISIONS = ['exact', 'approximate', 'month', 'year', 'unknown', 'month_only', 'year_only'] as const;
 
 const MONEY_TYPES = ['requested', 'paid', 'unknown'] as const;
 
 // All area slugs — must match the frontend geo list.
 // Using z.string() with min(1) to avoid hardcoding the full list here;
 // the frontend Zod schema validates against AREAS at submit time.
-const areaSlug = z.string().trim().min(1, 'ঘটনার এলাকা বেছে নিন');
+const areaSlug = z.string().trim().min(1, 'ঘটনার এলাকা বেছে নিন').max(100);
 
 export const createReportSchema = z
 	.object({
@@ -47,6 +48,12 @@ export const createReportSchema = z
 			.default(''),
 
 		institutionNameUnknown: z.boolean().default(false),
+
+		// Optional registry link hints; resolved server-side (id → slug →
+		// exact unique name). Unknown values simply stay unlinked.
+		institutionId: z.string().trim().max(40).optional(),
+		institutionSlug: z.string().trim().max(100).optional(),
+		institutionGroup: z.string().trim().max(100).optional(),
 
 		category: z.enum(REPORT_CATEGORIES, {
 			errorMap: () => ({ message: 'অভিযোগের ধরন বেছে নিন' }),
@@ -74,6 +81,10 @@ export const createReportSchema = z
 			.refine(
 				(v) => new Date(v).getTime() <= Date.now(),
 				'ভবিষ্যতের তারিখ দেওয়া যাবে না',
+			)
+			.refine(
+				(v) => new Date(v).getTime() >= Date.UTC(2000, 0, 1),
+				'তারিখটি সঠিক নয়',
 			),
 
 		incidentDatePrecision: z.enum(DATE_PRECISIONS).default('exact'),
@@ -92,7 +103,7 @@ export const createReportSchema = z
 
 		moneyType: z.enum(MONEY_TYPES).default('unknown'),
 
-		officialFee: z.number().nonnegative().optional(),
+		officialFee: z.number().nonnegative().max(100_000_000).optional(),
 
 		accusedName: z.string().trim().max(120).optional(),
 		accusedDesignation: z.string().trim().max(120).optional(),
@@ -101,6 +112,21 @@ export const createReportSchema = z
 		referenceNumber: z.string().trim().max(80).optional(),
 
 		enableAnonymousInbox: z.boolean().default(false),
+
+		// Consent — mandatory, must be explicitly true.
+		truthAcknowledged: z.literal(true, {
+			errorMap: () => ({
+				message: 'তথ্য সত্য বলে স্বীকার করতে হবে',
+			}),
+		}),
+		policyAcknowledged: z.literal(true, {
+			errorMap: () => ({
+				message: 'নীতিমালা মেনে নিতে হবে',
+			}),
+		}),
+		policyVersion: z.string().trim().max(20).optional(),
+		// Frontend may send this UI field; accepted and ignored server-side.
+		contactReason: z.string().trim().max(200).optional(),
 	})
 	.superRefine((value, ctx) => {
 		if (!value.institutionNameUnknown && value.institutionName.length < 3) {

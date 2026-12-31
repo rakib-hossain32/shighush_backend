@@ -9,17 +9,30 @@ import {
 	redactReport,
 } from '@/controllers/report.controller';
 import { trackCase } from '@/controllers/track.controller';
-import { authenticate, authorize, optionalAuth } from '@/middlewares/auth.middleware';
+import {
+	createInstitutionResponse,
+	listInstitutionResponses,
+} from '@/controllers/institutionResponse.controller';
+import {
+	authenticate,
+	authorize,
+	optionalAuth,
+} from '@/middlewares/auth.middleware';
 import { validate } from '@/middlewares/validate.middleware';
+import {
+	reportSubmitRateLimit,
+	trackRateLimit,
+} from '@/middlewares/rateLimit.middleware';
 import { createReportSchema } from '@/validation/report.validation';
 
 const router = Router();
 
 // Public / Semi-protected routes
-router.post('/', validate(createReportSchema), createReport);
+router.post('/', reportSubmitRateLimit, validate(createReportSchema), createReport);
 router.get('/', optionalAuth, listReports); // Public gets published; authenticated staff gets queue/all
-router.get('/case/:caseId', getReportByCaseId); // By case ID (শি-০০১)
-router.get('/track/:caseId', trackCase); // Private tracking — requires secretToken query param
+router.get('/case/:caseId', optionalAuth, getReportByCaseId); // By case ID (শি-০০১)
+// Private tracking — secret token via X-Report-Token header only.
+router.get('/track/:caseId', trackRateLimit, trackCase);
 router.get('/:id', optionalAuth, getReportById); // By MongoDB ID
 
 // Protected routes
@@ -27,21 +40,30 @@ router.patch(
 	'/:id/status',
 	authenticate,
 	authorize('report:review'),
-	updateReportStatus
+	updateReportStatus,
 );
 
 router.post(
 	'/:id/assign',
 	authenticate,
 	authorize('user:write'),
-	assignReport
+	assignReport,
 );
+
+// Institution right-to-reply: staff record it, public reads published ones.
+router.post(
+	'/:id/institution-responses',
+	authenticate,
+	authorize('appeal:handle'),
+	createInstitutionResponse,
+);
+router.get('/:id/institution-responses', optionalAuth, listInstitutionResponses);
 
 router.patch(
 	'/:id/redact',
 	authenticate,
 	authorize('report:redact'),
-	redactReport
+	redactReport,
 );
 
 export default router;

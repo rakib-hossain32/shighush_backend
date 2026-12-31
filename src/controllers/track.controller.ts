@@ -2,12 +2,24 @@ import { Request, Response, NextFunction } from 'express';
 import Report from '@/models/report.model';
 import { Constants } from '@/config/constants';
 import ApiError from '@/utils/ApiError';
+import { verifySecretToken } from '@/utils/secretToken';
+import { caseIdLookupValues } from '@/utils/caseId';
+import { buildTimeline } from '@/utils/timeline';
+import InstitutionResponse from '@/models/institutionResponse.model';
+import {
+	transformInstitutionResponse,
+	type InstitutionResponseLike,
+} from '@/controllers/institutionResponse.controller';
 
 /**
- * GET /api/reports/track/:caseId?token=<secretToken>
+ * GET /api/v1/reports/track/:caseId
+ * Header: X-Report-Token: <secret token issued at submission>
  *
- * Private case tracking endpoint. Requires the one-time secret token issued
- * at submission time. Never returns the secretToken itself.
+ * Private case tracking. Internal moderator notes are never returned. The token is accepted ONLY via the
+ * X-Report-Token header (or a JSON body field) — never as a query
+ * parameter, because query strings are written to logs and browser
+ * history. Only the token's SHA-256 hash is stored; comparison is
+ * timing-safe. The token/hash is never returned.
  */
 export const trackCase = async (
 	req: Request,
@@ -15,70 +27,63 @@ export const trackCase = async (
 	next: NextFunction,
 ) => {
 	try {
-		const { caseId } = req.params;
-		const { token } = req.query;
-
-		if (!token || typeof token !== 'string') {
-			throw new ApiError(
-				Constants.HTTP_STATUS.BAD_REQUEST,
-				'Secret Token প্রয়োজন।',
-			);
-		}
-
-		// secretToken has select:false — must explicitly select it for this query only
-		const report = await Report.findOne({ caseId })
-			.select('+secretToken')
-			.lean();
-
-		if (!report) {
-			throw new ApiError(
-				Constants.HTTP_STATUS.NOT_FOUND,
-				'এই Case ID দিয়ে কোনো নথি পাওয়া যায়নি।',
-			);
-		}
-
-		// Constant-time comparison to prevent timing attacks
-		let tokenValid = false;
-		try {
-			const tokenBuffer = Buffer.from(token, 'hex');
-			const storedBuffer = Buffer.from(report.secretToken ?? '', 'hex');
-			if (tokenBuffer.length === storedBuffer.length && tokenBuffer.length > 0) {
-				const { timingSafeEqual } = await import('crypto');
-				tokenValid = timingSafeEqual(tokenBuffer, storedBuffer);
-			}
-		} catch {
-			tokenValid = false;
-		}
-
-		if (!tokenValid) {
+		const caseId = String(req.params.caseId ?? '').trim();
+		if (!caseId || caseId.length > 40) {
 			throw new ApiError(
 				Constants.HTTP_STATUS.FORBIDDEN,
-				'Secret Token সঠিক নয় বা মেয়াদোত্তীর্ণ।',
+				'Case ID অথবা গোপন টোকেন সঠিক নয়।',
+				true,
+				true,
+				'INVALID_REPORT_TOKEN',
+			);
+		}
+		const body = req.body as
+			| { token?: unknown; secretToken?: unknown }
+			| undefined;
+		const token =
+			req.get('x-report-token') ||
+			(typeof body?.token === 'string' ? body.token : undefined) ||
+			(typeof body?.secretToken === 'string' ? body.secretToken : undefined);
+
+		if (!token) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.BAD_REQUEST,
+				'গোপন টোকেন প্রয়োজন। X-Report-Token হেডারে টোকেন পাঠান।',
+				true,
+				true,
+				'REPORT_TOKEN_REQUIRED',
 			);
 		}
 
-		// Build status timeline from report history
-		const STATUS_LABELS: Record<string, string> = {
-			received: 'জমা গৃহীত',
-			submitted: 'জমা গৃহীত',
-			needs_info: 'অতিরিক্ত তথ্য প্রয়োজন',
-			under_review: 'পর্যালোচনা চলছে',
-			awaiting_redaction: 'রিডাকশনের জন্য অপেক্ষারত',
-			published: 'প্রকাশিত',
-			rejected: 'প্রত্যাখ্যাত',
-			archived: 'আর্কাইভড',
-			removed: 'সরানো হয়েছে',
-			resolved: 'সমাধান হয়েছে',
-		};
+		// secretTokenHash has select:false — select it for this query only.
+		const report = await Report.findOne({ caseId: { $in: caseIdLookupValues(caseId) } })
+			.select('+secretTokenHash')
+			.lean();
 
-		const timeline = [
-			{
-				id: 'submitted',
-				status: report.status,
-				note: STATUS_LABELS[report.status] ?? report.status,
-				at: report.createdAt.toISOString(),
-			},
-		];
+		// Same error for unknown caseId and wrong token, so case IDs cannot
+		// be probed for existence.
+		if (!report || !verifySecretToken(token, report.secretTokenHash)) {
+			throw new ApiError(
+				Constants.HTTP_STATUS.FORBIDDEN,
+				'Case ID অথবা গোপন টোকেন সঠিক নয়।',
+				true,
+				true,
+				'INVALID_REPORT_TOKEN',
+			);
+		}
+
+		// Real events only: statusHistory (or created/published timestamps
+		// for pre-Phase-2 reports). No synthetic timeline entries.
+		const timeline = buildTimeline(report, 'track');
+		const responseRows =
+			report.status === 'published'
+				? await InstitutionResponse.find({
+						reportId: report._id,
+						status: 'published',
+					})
+						.sort({ respondedAt: 1 })
+						.lean()
+				: [];
 
 		res.json({
 			success: true,
@@ -94,9 +99,13 @@ export const trackCase = async (
 				updatedAt: report.updatedAt.toISOString(),
 				publishedAt: report.publishedAt?.toISOString() ?? null,
 				publicTitle: report.title ?? null,
-				moderatorNote: report.moderatorNote ?? null,
 				timeline,
-				messages: [], // anonymous inbox messages — future feature
+				responses: responseRows.map((r) =>
+					transformInstitutionResponse(r as InstitutionResponseLike),
+				),
+				// Anonymous inbox messaging is not implemented; empty is the
+				// honest state (no fabricated messages).
+				messages: [],
 			},
 		});
 	} catch (err) {

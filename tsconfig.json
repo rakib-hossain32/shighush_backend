@@ -2,26 +2,36 @@
 	"compilerOptions": {
 		"target": "ES2022",
 		"module": "commonjs",
-		"lib": ["ES2022"],
+		"lib": [
+			"ES2022"
+		],
 		"outDir": "./dist",
-		"rootDir": "./src",
-		"baseUrl": ".",
 		"esModuleInterop": true,
 		"resolveJsonModule": true,
 		"strict": true,
 		"forceConsistentCasingInFileNames": true,
 		"skipLibCheck": true,
-
 		"sourceMap": true,
 		"removeComments": false,
 		"noUnusedLocals": true,
 		"noUnusedParameters": true,
 		"noImplicitReturns": true,
 		"noFallthroughCasesInSwitch": true,
+		"baseUrl": ".",
 		"paths": {
-			"@/*": ["./src/*"]
+			"@/*": [
+				"./src/*"
+			]
 		}
 	},
-	"include": ["src/**/*"],
-	"exclude": ["node_modules", "dist"]
+	"include": [
+		"src/**/*",
+		"api/**/*",
+		"tests/**/*",
+		"vitest.config.mts"
+	],
+	"exclude": [
+		"node_modules",
+		"dist"
+	]
 }

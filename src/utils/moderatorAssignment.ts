@@ -1,6 +1,5 @@
 import { Types } from 'mongoose';
 import User from '@/models/user.model';
-import Report from '@/models/report.model';
 import Counter from '@/models/counter.model';
 import logger from '@/utils/logger';
 
@@ -10,91 +9,47 @@ export interface AssignedModeratorResult {
 }
 
 /**
- * Dynamically assigns the next moderator using a fair Round-Robin distribution.
+ * Fair round-robin moderator assignment, race-safe.
  *
- * Rotation behavior:
- * - Deterministic ordering by user creation timestamp and ID (`createdAt: 1, _id: 1`).
- * - Tracks the last assigned moderator ID in the Counter collection.
- * - If 3 moderators exist: M1 -> M2 -> M3 -> M1 -> M2 -> M3...
- * - If 1 or more moderators are newly added (e.g. after M3, list becomes [M1, M2, M3, M4, M5]):
- *   next assignment smoothly targets the new moderators (M4 -> M5) before cycling back to M1.
- * - If a moderator is removed or their role is changed:
- *   gracefully resets/continues with the next available active moderator without failure.
+ * The rotation slot is claimed with an atomic Counter $inc, so two
+ * reports submitted at the same moment always receive different slots
+ * (the old read-then-set version could hand both to one moderator).
+ * Only active Moderators participate; ordering is deterministic
+ * (createdAt, then _id). If the moderator list changes size, the modulo
+ * keeps distribution even without any stored "last moderator" state.
  */
 export async function getNextRoundRobinModerator(): Promise<AssignedModeratorResult | null> {
 	try {
-		const moderators = await User.find({ role: 'Moderator' })
+		const moderators = await User.find({
+			role: 'Moderator',
+			isActive: { $ne: false },
+		})
 			.sort({ createdAt: 1, _id: 1 })
 			.select('_id name')
+			.limit(200)
 			.lean();
 
-		if (!moderators || moderators.length === 0) {
+		if (moderators.length === 0) {
 			return null;
 		}
 
-		if (moderators.length === 1) {
-			const single = moderators[0];
-			await Counter.findOneAndUpdate(
-				{ key: 'moderator_round_robin' },
-				{
-					$set: {
-						seq: 0,
-						lastModeratorId: single._id,
-					},
-				},
-				{ upsert: true, new: true }
-			);
-			return {
-				id: single._id as Types.ObjectId,
-				name: single.name,
-			};
-		}
-
-		// Retrieve previous assignment state from Counter
-		const counterDoc = await Counter.findOne({ key: 'moderator_round_robin' });
-		let lastAssignedModId: string | null = null;
-
-		if (counterDoc && counterDoc.lastModeratorId) {
-			lastAssignedModId = counterDoc.lastModeratorId.toString();
-		} else {
-			// Fallback: check most recently assigned report in the database
-			const lastAssignedReport = await Report.findOne({ assignedTo: { $exists: true, $ne: null } })
-				.sort({ createdAt: -1, _id: -1 })
-				.select('assignedTo')
-				.lean();
-			if (lastAssignedReport?.assignedTo) {
-				lastAssignedModId = lastAssignedReport.assignedTo.toString();
-			}
-		}
-
-		let nextIndex = 0;
-		if (lastAssignedModId) {
-			const lastIndex = moderators.findIndex((m) => m._id.toString() === lastAssignedModId);
-			if (lastIndex !== -1) {
-				nextIndex = (lastIndex + 1) % moderators.length;
-			} else {
-				// If previous moderator is no longer an active moderator, restart at beginning
-				nextIndex = 0;
-			}
-		}
-
-		const chosenModerator = moderators[nextIndex];
-
-		// Persist state atomically
-		await Counter.findOneAndUpdate(
+		const counter = await Counter.findOneAndUpdate(
 			{ key: 'moderator_round_robin' },
-			{
-				$set: {
-					seq: nextIndex,
-					lastModeratorId: chosenModerator._id,
-				},
-			},
-			{ upsert: true, new: true }
+			{ $inc: { seq: 1 } },
+			{ upsert: true, new: true },
 		);
+		const index = (counter.seq - 1) % moderators.length;
+		const chosen = moderators[index];
+
+		// Observability only; the atomic seq above is the source of truth.
+		await Counter.updateOne(
+			{ key: 'moderator_round_robin' },
+			{ $set: { lastModeratorId: chosen._id } },
+		).catch(() => undefined);
 
 		return {
-			id: chosenModerator._id as Types.ObjectId,
-			name: chosenModerator.name,
+			id: chosen._id as Types.ObjectId,
+			name: chosen.name,
 		};
 	} catch (error) {
 		logger.error({ err: error }, 'Error in getNextRoundRobinModerator');

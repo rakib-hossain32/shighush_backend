@@ -6,11 +6,12 @@ import {
 	updateFlagStatus,
 } from '@/controllers/flag.controller';
 import { authenticate, authorize } from '@/middlewares/auth.middleware';
+import { publicSubmitRateLimit } from '@/middlewares/rateLimit.middleware';
 
 const router = Router();
 
 // Public routes
-router.post('/', createFlag);
+router.post('/', publicSubmitRateLimit, createFlag);
 
 // Protected routes
 router.get(

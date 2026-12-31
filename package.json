@@ -1,29 +1,51 @@
 {
-	"name": "my-app",
+	"name": "shighush-backend",
 	"version": "1.0.0",
-	"description": "Production-ready Express TypeScript application",
+	"private": true,
+	"description": "Shighush (শিঘুষ) backend API — Express + TypeScript + MongoDB corruption/irregularity reporting platform",
 	"main": "dist/server.js",
 	"type": "commonjs",
 	"packageManager": "pnpm@10.28.0",
+	"engines": {
+		"node": ">=20",
+		"pnpm": ">=10"
+	},
 	"scripts": {
 		"dev": "tsx watch src/server.ts",
-		"build": "tsc && tsc-alias",
-		"vercel-build": "echo 'Building for Vercel...' && tsc && tsc-alias",
+		"build": "tsc -p tsconfig.build.json && tsc-alias -p tsconfig.build.json",
+		"vercel-build": "tsc -p tsconfig.build.json && tsc-alias -p tsconfig.build.json",
 		"start": "node --enable-source-maps dist/server.js",
-		"lint": "eslint src --ext .ts --fix",
-		"format": "prettier --write \"src/**/*.ts\"",
-		"clean": "rimraf dist",
-		"seed": "tsx src/scripts/seed.ts"
+		"typecheck": "tsc --noEmit",
+		"lint": "eslint src api tests vitest.config.mts",
+		"lint:fix": "eslint src api tests vitest.config.mts --fix",
+		"format": "prettier --write \"src/**/*.ts\" \"api/**/*.ts\" \"tests/**/*.ts\"",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+		"seed": "tsx src/scripts/seed.ts",
+		"seed:admin": "tsx src/scripts/seedAdmin.ts",
+		"migrate:secret-tokens": "tsx src/scripts/migrateSecretTokens.ts",
+		"migrate:phase3": "tsx src/scripts/migratePhase3.ts",
+		"backfill:phase2": "tsx src/scripts/backfillInstitutionLinks.ts"
 	},
 	"keywords": [
 		"express",
 		"typescript",
-		"api"
+		"mongodb",
+		"mongoose",
+		"shighush",
+		"civic-tech",
+		"bangladesh"
 	],
-	"author": "",
+	"author": "Abdullah Al Anas",
 	"license": "ISC",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/rakib-hossain32/shighush_backend.git"
+	},
 	"dependencies": {
 		"bcryptjs": "^2.4.3",
+		"cloudinary": "^2.12.1",
 		"compression": "^1.8.1",
 		"cors": "^2.8.5",
 		"dotenv": "^17.2.3",
@@ -34,6 +56,7 @@
 		"mongoose": "^8.0.0",
 		"morgan": "^1.10.1",
 		"multer": "^2.3.0",
+		"nodemailer": "11.4.1",
 		"pino": "^10.1.0",
 		"pino-pretty": "^13.1.2",
 		"resend": "^6.28.0",
@@ -49,17 +72,22 @@
 		"@types/morgan": "^1.9.10",
 		"@types/multer": "^2.2.0",
 		"@types/node": "^24.10.0",
+		"@types/nodemailer": "^8.0.2",
+		"@types/supertest": "^7.2.1",
 		"@typescript-eslint/eslint-plugin": "^8.46.3",
 		"@typescript-eslint/parser": "^8.46.3",
 		"@vercel/node": "^13.0.0",
 		"eslint": "^9.39.1",
 		"eslint-config-prettier": "^10.1.8",
 		"eslint-plugin-prettier": "^5.5.4",
+		"mongodb-memory-server": "^12.1.0",
 		"prettier": "^3.6.2",
+		"supertest": "^7.3.2",
 		"tsc-alias": "^1.8.16",
 		"tsconfig-paths": "^4.2.0",
 		"tsx": "^4.20.6",
 		"typescript": "^5.9.3",
-		"typescript-eslint": "^8.46.3"
+		"typescript-eslint": "^8.46.3",
+		"vitest": "^5.1.2"
 	}
 }

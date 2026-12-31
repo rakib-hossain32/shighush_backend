@@ -3,7 +3,25 @@ import config from '@/config/environment';
 
 const logger = pino({
 	level: config.logLevel,
-	transport: !config.isProduction
+	// Never write credentials/tokens to logs, even if an object carrying
+	// them is passed to the logger by mistake.
+	redact: {
+		paths: [
+			'req.headers.authorization',
+			'req.headers["x-report-token"]',
+			'headers.authorization',
+			'headers["x-report-token"]',
+			'password',
+			'secretToken',
+			'secretTokenHash',
+			'token',
+			'*.password',
+			'*.secretToken',
+			'*.secretTokenHash',
+		],
+		censor: '[redacted]',
+	},
+	transport: !config.isProduction && !config.isTest && !process.env.VERCEL
 		? {
 				target: 'pino-pretty',
 				options: {

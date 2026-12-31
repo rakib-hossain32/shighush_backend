@@ -6,3 +6,5 @@ export { default as Flag } from './flag.model';
 export { default as AuditLog } from './auditLog.model';
 export { default as Person } from './person.model';
 export { default as Evidence } from './evidence.model';
+export { default as InstitutionResponse } from './institutionResponse.model';
+export { default as NotificationLog } from './notificationLog.model';
